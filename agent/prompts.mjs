@@ -109,3 +109,17 @@ export function buildSimplifySystem() {
   if (typeof value !== 'string') throw new Error('config/behavior.json 缺少 simplify.system');
   return value;
 }
+
+// 画面核对：识别遍用窄提示词（不掺人格、表情、社交规则），回复遍只追加"能说什么名字"的硬规则。
+// 两段都从 config/behavior.json 读，改口径不用碰代码。
+export function buildVisualIdentifySystem() {
+  const value = behaviorConfig().visual?.identifySystem;
+  if (typeof value !== 'string' || !value.trim()) throw new Error('config/behavior.json 缺少 visual.identifySystem');
+  return value;
+}
+
+export function buildVisualReplyRule(payload) {
+  const rule = behaviorConfig().visual?.replyRule;
+  if (typeof rule !== 'string' || !rule.trim()) throw new Error('config/behavior.json 缺少 visual.replyRule');
+  return rule + JSON.stringify(payload);
+}

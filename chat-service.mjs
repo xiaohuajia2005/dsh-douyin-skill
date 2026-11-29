@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=12';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=13';
+import { createVisualCache } from './service/visual-cache.mjs';
 import { createMemeWiki } from './meme-wiki.mjs';
 import { loadApiConfig, redact } from './api-agent.mjs';
 import { messageFingerprint, messageContent, messageContentEqual, messageWatermark, compareMessageWatermark, isOpenBacklogRecord, mapBacklogMessages, backlogOutgoingReadback, validBacklogQualification, qualifyNativeUnanswered } from './chat-message.mjs';
@@ -76,6 +77,9 @@ export class ChatService {
     if(onPrepared!==undefined&&typeof onPrepared!=='function')throw new TypeError('准备完成回调必须是本机函数。');
     if (videoLimits !== undefined && typeof videoLimits?.state !== 'function') throw new TypeError('分享作品时限须使用本机视频用量服务。');
     Object.assign(this, { browser, config, agent, stateDir, pollIntervalMs, fullScanIntervalMs, mediaAdapter, observeSharedWork, videoLimits, onPrepared });
+    // 画面核对缓存：同一张表情包第二次进来直接复用结论，不再花一次识别 + 两次检索。
+    // 缓存不可用只是退化成"每次重新识别"，不影响回复，所以这里吞掉异常。
+    try { if (this.agent && !this.agent.visualCache) this.agent.visualCache = createVisualCache(path.join(stateDir, 'visual-identify.json')); } catch { /* 保持无缓存 */ }
     this.outputAssets = outputAssets ?? (typeof browser?.sendImageMessage === 'function' ? new ChatOutputAssets() : null);
     this.outbound = outboundCoordinator ?? new OutboundCoordinator({ stateDir, source: browser.controller?.source === 'dsh-chat' ? 'dsh' : 'api' });
     this.policyFile = path.join(stateDir, 'chat-policy.json');
@@ -1725,6 +1729,8 @@ export class ChatService {
           const tModelEnd = Date.now();
           // 认不出具体专名时模型会要求临时查一次；把查了什么、有没有查到留成可核对记录。
           if (this.agent.lastWebLookup) this.log('reply.web_lookup', { recipientId: contact.id, ...this.agent.lastWebLookup });
+          // 画面核对：识别出哪些候选、核实了哪几个、耗时多少；失败也留一行，便于事后定位。
+          if (this.agent.lastVisualIdentify) this.log('reply.visual_identified', { recipientId: contact.id, ...this.agent.lastVisualIdentify });
           if(this.groupVideos&&contact.isGroup===true)for(const item of mediaMessages){const observed=mediaObservations.find(value=>value.messageId===item.id);if(observed)try{this.groupVideos.adoptReplyObservation(contact,item,observed,reply.text);}catch{this.log('group_video.note_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'});}}
           mark.pending.generatedText = reply.text; if(reply.stickerId)mark.pending.stickerId=reply.stickerId; if(reply.emojiName)mark.pending.generatedEmoji=reply.emojiName; this.persist();
           // 生成期间若用户已经回复，或对方又发消息，跳过本次发送。
