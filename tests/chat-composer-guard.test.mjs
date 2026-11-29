@@ -32,13 +32,18 @@ test('C4 输入框里有附件/文件弹窗时优先按 attachment 跳过', () =
   assert.equal(composerGuard(clean({ fileModal: 1 })).reason, MANUAL_COMPOSER_REASONS.ATTACHMENT);
 });
 
-test('C5 有焦点且页面本身有系统焦点，算人正停在输入框里', () => {
+test('C5 只有光标停在空输入框里，不算人工在写（2026-11-23 推翻旧判定）', () => {
+  // 旧判定是「有焦点 + 页面有系统焦点 → 人在写」。实测证伪：专用窗口最小化时
+  // document.hasFocus() 仍可能为 true，于是自己发完留下的焦点被当成人在写，
+  // 一条真实的待回消息（对方回「那不是狗吗？」）被每分钟跳过一次，十几分钟没回出去。
+  // 现在只认草稿和附件；焦点只作为观察字段。
   const result = composerGuard(clean({ focused: true, pageFocused: true }));
-  assert.equal(result.manual, true);
-  assert.equal(result.reason, MANUAL_COMPOSER_REASONS.FOCUS);
+  assert.equal(result.manual, false);
+  assert.equal(result.reason, null);
+  assert.equal(result.detail.focusOnly, true);
 });
 
-test('C6 只是焦点残留（页面在后台）不算人工在写——否则补答会被永久跳过', () => {
+test('C6 焦点残留配上后台页面同样不算人工在写', () => {
   // 上一次自动化发送用 fill() 聚焦过输入框，窗口最小化后 activeElement 仍可能是它。
   // 只看 focused 会把「自己的残留」当成「人在写」，这个用例专门锁死这个反例。
   assert.equal(composerGuard(clean({ focused: true, pageFocused: false })).manual, false);

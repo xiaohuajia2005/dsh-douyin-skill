@@ -4,7 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { UsageLedger } from './usage-ledger.mjs';
 import { WatchOptions } from './watch-options.mjs';
-import { DiagnosticsService } from './diagnostics.mjs?v=18';
+import { DiagnosticsService } from './diagnostics.mjs?v=19';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 
 const PREFIX = '/api/douyin-browser';
@@ -51,7 +51,7 @@ export function createNativeSettingsRoute({ getController, getComments, getRepor
       switch (url.pathname.slice(PREFIX.length)) {
         case '/diagnostics':
         case '/diagnostics/repair': {
-          const service = getDiagnostics ? await getDiagnostics() : diagnostics ??= new DiagnosticsService({ source: 'dsh', controller, modeService: await getMode(), modelConfigured: () => modelSettings.state().configured, videoLimits: controller.limits(), watchService: getWatch, watchSchedule, usageLedger, optionsService, paths: { ...resolveRuntimePaths(), stateDir }, commentComposer: async () => { const { inspectCommentComposerForDiagnostics } = await import('./comment-browser.mjs?v=19'); return inspectCommentComposerForDiagnostics(controller); } });
+          const service = getDiagnostics ? await getDiagnostics() : diagnostics ??= new DiagnosticsService({ source: 'dsh', controller, modeService: await getMode(), modelConfigured: () => modelSettings.state().configured, videoLimits: controller.limits(), watchService: getWatch, watchSchedule, usageLedger, optionsService, paths: { ...resolveRuntimePaths(), stateDir }, commentComposer: async () => { const { inspectCommentComposerForDiagnostics } = await import('./comment-browser.mjs?v=21'); return inspectCommentComposerForDiagnostics(controller); } });
           if (url.pathname.endsWith('/repair')) value = await service.repair(input);
           else { empty(input); value = await service.run(); }
           break;

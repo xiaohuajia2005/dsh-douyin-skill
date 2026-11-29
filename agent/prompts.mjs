@@ -28,6 +28,17 @@ export function buildEmojiGuidance(allowedEmoji) {
   return guidance + JSON.stringify(allowedEmoji);
 }
 
+// 联网查证：只在真的需要认出具体专名时让模型喊一次查，查到后重答一轮。
+export function searchEnabled() {
+  return behaviorConfig().search?.enabled !== false;
+}
+
+export function buildSearchGuidance() {
+  const guidance = behaviorConfig().search?.guidance;
+  if (typeof guidance !== 'string') throw new Error('config/behavior.json 缺少 search.guidance');
+  return guidance;
+}
+
 // ---- 迭代 2：说话方式 / 主动开口 / 观看决策 ----
 
 export function buildStyleGuide() {
@@ -42,11 +53,13 @@ export function buildProactiveGuidance() {
   return value;
 }
 
-// kind === 'reply-pending' → 接上对方最后一条；其余值（含 'greet'）→ 全新问候。
-// 分支条件与重构前的三元表达式完全一致，不要"顺手"改成枚举校验。
+// kind === 'reply-pending' → 接上对方最后一条；
+// kind === 'stale-greet' → 对方沉默太久，重新开话头，绝不接旧句子；
+// 其余值（含 'greet'）→ 全新问候。
+// 分支条件与重构前的三元表达式保持一致，不要"顺手"改成枚举校验。
 export function buildProactiveOpening(kind, lastText) {
   const openings = behaviorConfig().proactive?.openings;
-  const pick = kind === 'reply-pending' ? openings?.replyPending : openings?.greet;
+  const pick = kind === 'reply-pending' ? openings?.replyPending : kind === 'stale-greet' ? openings?.stale : openings?.greet;
   if (typeof pick?.template !== 'string' || typeof pick?.emptyLastText !== 'string') {
     throw new Error('config/behavior.json 缺少 proactive.openings 模板');
   }

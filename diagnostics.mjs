@@ -5,6 +5,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolveRuntimePaths, resolveNodeExecutable } from './runtime-paths.mjs';
 import { probeEdgeInstallation, sanitizeBrowserFailure } from './browser-host.mjs';
+import { startupStatus } from './service/run-marker.mjs';
+import { localStamp } from './service/event-time.mjs';
 
 const execute = promisify(execFile);
 const VERSION = '1.4.6';
@@ -25,6 +27,7 @@ const failures = {
   policy: ['POLICY_UNREADABLE', '时间或主题设置无法读取。', '保留原文件，在设置页核对；损坏文件需要人工处理。'],
   worker: ['WORKER_UNREADABLE', '运行锁或预算记录无法读取。', '保留原记录，核对运行入口；不要删除锁或重置预算。'],
   usage: ['USAGE_UNREADABLE', '用量记录无法读取。', '检查文件权限，保留原用量记录。'],
+  last_exit: ['EXIT_STATE_UNKNOWN', '上次退出方式无法确认。', '重新自检；反复失败时向维护者提供这份报告。'],
 };
 
 // F2：评论控件可识别性。纯映射函数——把 comment-browser 的只读自检结果翻译成
@@ -133,6 +136,31 @@ export async function runDiagnostics({ source = 'api', modelConfigured = false, 
   await check('usage', '用量记录', () => {
     const state = usageLedger?.state();
     return { warning: state?.damagedRecords > 0, message: state?.damagedRecords ? `有 ${state.damagedRecords} 项记录异常，原文件已保留。` : '用量记录可读取。', resolution: state?.damagedRecords ? resolution('user', ['保留异常记录并提交维护者核对，不清空历史用量。']) : resolution('none') };
+  });
+  await check('last_exit', '上次退出方式', () => {
+    const status = startupStatus();
+    if (!status?.unclean) return { message: '上次是正常收尾退出，本次不重扫。', evidence: { unclean: false, code: status?.code ?? 'UNKNOWN' } };
+    const previous = status.previous ?? {};
+    const started = previous.startedAt ? localStamp(previous.startedAt) : null;
+    const ran = Number.isInteger(previous.ranMinutes) ? `，运行约 ${previous.ranMinutes} 分钟` : '';
+    const rescan = status.rescan;
+    const scanned = rescan
+      ? `本次启动已重扫 ${rescan.contacts} 个会话：${rescan.findings} 条未回复的入站消息、${rescan.uncertain} 条发送未确认。`
+      : '本次启动的重扫还没跑（私信回复服务未启动，或仍在建立基线）。';
+    return {
+      warning: true,
+      code: 'UNEXPECTED_EXIT_PREVIOUS_RUN',
+      message: `上次运行没有走到收尾就结束了（${started ? `启动于 ${started}` : '启动时间不明'}${ran}），系统按"未响应"结束了进程。${scanned}`,
+      resolution: resolution('user', [
+        '重扫发现的未回复消息不会自动补发，未确认的发送只做人工核对——需要回复请看着清单自己确认。',
+        '关闭 DSH 时别用「应用」分组里的「结束任务」（就是它报"该操作对该进程无效"），改用「详细信息」里的 DeepSeek Harness.exe → 结束进程树。',
+      ]),
+      evidence: {
+        unclean: true, code: status.code ?? null,
+        previousStartedAt: previous.startedAt ?? null, previousPid: previous.pid ?? null,
+        rescan: rescan ? { contacts: rescan.contacts, findings: rescan.findings, uncertain: rescan.uncertain } : null,
+      },
+    };
   });
   let live;
   await check('browser_connection', '专用浏览器连接', async () => {

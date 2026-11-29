@@ -3,11 +3,15 @@ import { isChatShareableMemory } from './memory.mjs';
 import { scrubMemoryText } from './qq-sync.mjs';
 import { videoImageParts } from './video-storyboard.mjs';
 import { chatMessageSummary } from './chat-message.mjs';
-import { parseChatOutput, chatEmojiCatalog } from './chat-output.mjs';
-import { buildChatPrompt, buildEmojiGuidance, buildStyleGuide, buildProactiveGuidance, buildProactiveOpening, buildWatchDecisionPrompt, buildMemoryExtractPrompts, buildVideoDescribeSystem, buildVideoMetadataPrefix, buildSimplifySystem } from './agent/prompts.mjs';
+import { parseChatOutput, chatEmojiCatalog, stripInternalPayload } from './chat-output.mjs?v=3';
+import { buildChatPrompt, buildEmojiGuidance, buildStyleGuide, buildProactiveGuidance, buildProactiveOpening, buildWatchDecisionPrompt, buildMemoryExtractPrompts, buildVideoDescribeSystem, buildVideoMetadataPrefix, buildSimplifySystem, buildSearchGuidance, searchEnabled } from './agent/prompts.mjs?v=2';
+import { createWebLookup, sanitizeSearchQuery, formatLookupEvidence } from './service/web-lookup.mjs';
+
+// 模型认不出具体专名时会先只吐这一行；查到资料后带上去重答一轮。
+const SEARCH_MARKER = /\[\[DY_SEARCH:([^\]\r\n]{1,80})\]\]/u;
 
 export function normalizeChatReplyText(value) {
-  const text = typeof value === 'string' ? value.trim().replace(/^(?:(?:\[自动回复\]|【自动回复】)\s*)+/u, '').replace(/\[\[(?:VOICE:[^\]]*|QQ_STICKER_ONLY|DY_STICKER:[^\]]*)\]\]/gu, '').replace(/\[\[QQ_BREAK\]\]/gu, '\n').replace(/\n{3,}/gu, '\n\n').trim() : '';
+  const text = typeof value === 'string' ? stripInternalPayload(value.trim().replace(/^(?:(?:\[自动回复\]|【自动回复】)\s*)+/u, '').replace(/\[\[(?:VOICE:[^\]]*|QQ_STICKER_ONLY|DY_STICKER:[^\]]*|DY_SEARCH:[^\]]*)\]\]/gu, '').replace(/\[\[QQ_BREAK\]\]/gu, '\n').replace(/\n{3,}/gu, '\n\n').trim()) : '';
   if (!text || [...text].length > 1000) throw new Error('私信回复为空或超过 1000 个字符，未发送。');
   return text;
 }
@@ -116,12 +120,15 @@ function mediaReplySummary(observation) {
 // 只收录两岸字形不同的常用字，用来判断是否需要转简体。
 const TRADITIONAL_HINT = /[說麼這個們對時會過來裡為與學覺點開關頭種霧準確後還讓從給沒聽寫講話實現發變樣認識態願應該當於進動邊樂錢買賣愛見語讀書車門問間陽陰雲電話機]/u;
 export class ChatAgent {
-  constructor({ config = loadApiConfig(), personaMemory, memoryStore, getMemoryStore, fetchImpl = fetch, replyProvider, timeoutMs = 45_000, replyTokens = 512 } = {}) {
+  constructor({ config = loadApiConfig(), personaMemory, memoryStore, getMemoryStore, fetchImpl = fetch, replyProvider, searchProvider, timeoutMs = 45_000, replyTokens = 512 } = {}) {
     if (!Number.isSafeInteger(replyTokens) || replyTokens < 1 || replyTokens > 512) throw new Error('私信回复最多生成 512 token。');
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw new Error('私信请求超时须在 1 至 60000 毫秒之间。');
     if (replyProvider !== undefined && typeof replyProvider !== 'function') throw new TypeError('私信回复提供器必须是本机函数。');
+    if (searchProvider !== undefined && searchProvider !== null && typeof searchProvider !== 'function') throw new TypeError('联网查证提供器必须是本机函数。');
     if (getMemoryStore !== undefined && typeof getMemoryStore !== 'function') throw new TypeError('共享记忆读取器必须是本机函数。');
-    Object.assign(this, { config, personaMemory, memoryStore, getMemoryStore, fetchImpl, replyProvider, timeoutMs, replyTokens });
+    // 传 null 表示明确关闭；不传则接本机 modsearch 引擎，找不到引擎时 lookup 一律返回 null，回复照常发。
+    const lookup = searchProvider === null ? null : searchProvider ?? (searchEnabled() ? createWebLookup() : null);
+    Object.assign(this, { config, personaMemory, memoryStore, getMemoryStore, fetchImpl, replyProvider, searchProvider: lookup, timeoutMs, replyTokens, lastWebLookup: null });
   }
 
   async inspectSharedVideo({ message, observation, signal, watching = {} } = {}) {
@@ -215,9 +222,10 @@ export class ChatAgent {
     this.usageLedger?.record({ source: this.source || 'api', kind: 'chat', model: this.config.model, usage: data.usage });
     return String(choice?.message?.content || '');
   }
-  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [] } = {}) {
+  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [], avoidTexts = [] } = {}) {
     if (!['reply', 'group-video-observation', 'proactive'].includes(purpose)) throw new Error('聊天模型用途无效。');
     const observingVideo = purpose === 'group-video-observation', proactive = purpose === 'proactive', usageKind = observingVideo ? 'watch' : 'chat';
+    this.lastWebLookup = null;
     if (observingVideo) { outputCatalog = []; conversation = undefined; }
     if (!this.config.apiKey && !this.replyProvider) throw new Error('未配置 DeepSeek API Key。');
     if (!Array.isArray(messages) || !messages.length || (!proactive && messages.at(-1)?.sender !== 'incoming')) throw new Error('私信回复需要当前联系人的新收到消息。');
@@ -236,6 +244,13 @@ export class ChatAgent {
         }
         return { role: message.sender === 'incoming' ? 'user' : 'assistant', content: body };
       });
+    // 2026-11-26：问候场景下 buildGreetMessages 会故意剥掉旧正文，避免模型接着几天前的话往下说。
+    // 剥空之后这里原先直接抛错，导致 proactive 每 5 分钟失败一次、问候永远发不出去。
+    // 问候本来就不需要对方先说话，所以补一条明确的触发说明；其他场景仍按缺少正文处理。
+    // stale-greet（对方超窗未回后重新开口）同样是"不需要对方先说话"，一并放行。
+    if (!content.length && proactive && proactiveKind !== 'reply-pending') {
+      content.push({ role: 'user', content: '（系统说明：这不是对方发来的话。对方此刻没有待回复的新消息，这一轮按【这一轮是你先开口】执行：直接写你要说的 1 到 2 条短消息，不要回应或复述这条说明，也不要解释自己在做什么。）' });
+    }
     if (!content.length) throw new Error('没有可回复的消息正文。');
     // 2026-11-21：只有分享卡片、没有画面采样时，禁止声称“看过”。
     const sharedCards = messages.filter(item => item.media?.type === 'shared-work').slice(-3);
@@ -246,6 +261,10 @@ export class ChatAgent {
     const referenceGuard = hasReference ? '\n\n【引用消息】这轮消息里带 reference 字段的是对方引用（回复）的旧消息，正文才是新说的。先读懂 reference 指的那句话，再结合正文回应；不要把两者混成一句，也不要答非所问。' : '';
     const evidenceGuard = unobservedCards.length ? '\n\n【画面证据边界】本轮对这几个分享作品只有封面和标题，没有画面采样：' + unobservedCards.map(item => item.media.videoId).join('、') + '。禁止说“我看了/我看过/画面里是…”或描述具体画面，只能说看到了分享的封面或标题，或请对方讲重点；被追问时要坦白没看清。' : '';
     // 2026-11-22：对方在上一条回复之后连发多条时，要整体读懂再回，不能只接最后一句。
+    // 2026-11-23：问候不能把以前说过的原话一字不改地再发一遍。这里只把“最近发过什么”摆给模型看，
+    // 真正的拦截在 chat-service 里做（模型有随机性，光靠提示词挡不住）。
+    const avoidList = proactive && Array.isArray(avoidTexts) ? avoidTexts.filter(text => typeof text === 'string' && text.trim()).slice(-8).map(text => text.trim().slice(0, 120)) : [];
+    const repeatGuard = avoidList.length ? '\n\n【不要复读】下面这些是你在本会话最近已经发过的原话：' + JSON.stringify(avoidList) + '\n这次不要再逐字重复它们，也不要只改标点或换个语气词就重发；换一个具体、当下的话头。' : '';
     const pendingGuard = pendingCount > 1 ? '\n\n【连续消息】对方在你上一条回复之后连续发了 ' + pendingCount + ' 条消息。这几条要一起读懂再回：主线可能分散在前后，前面铺背景、后面补充或追问。不要只回应最后一条，也不要逐条机械复述。' : '';
     const parts=[]; let imageParts=0;
     for(const observation of mediaObservations) {
@@ -287,23 +306,37 @@ export class ChatAgent {
       const allowedEmoji = (Array.isArray(emojiCatalog) ? emojiCatalog : chatEmojiCatalog()).filter(item => typeof item?.id === 'string' && item.id && typeof item.remark === 'string').slice(0, 40);
       const emojiGuidance = allowedEmoji.length ? buildEmojiGuidance(allowedEmoji) : '';
       const watchContext=observingVideo?{persona:redact(manualPersona.slice(0,6000),[this.config.apiKey]),interests:(snapshot?.interests||[]).filter(i=>['like','dislike'].includes(i.signal)&&i.evidenceCount>0).slice(0,15).map(i=>({topic:String(i.topic).slice(0,100),signal:i.signal})),previousNote:typeof videoWatching?.previousNote==='string'?redact(videoWatching.previousNote.slice(0,1000),[this.config.apiKey]):'',segments:Number.isFinite(videoWatching?.segments)?videoWatching.segments:1,playbackProgressSeconds:Number.isFinite(videoWatching?.playbackProgressSeconds)?videoWatching.playbackProgressSeconds:null,frames:Number.isFinite(videoWatching?.frames)?videoWatching.frames:null,reachedEnd:videoWatching?.reachedEnd===true}:undefined;
-      const systemPrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + evidenceGuard + pendingGuard;
+      const searchable = Boolean(this.searchProvider) && purpose === 'reply' && !proactive;
+      const systemPrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + evidenceGuard + pendingGuard+(searchable ? buildSearchGuidance() : '');
       const cancelled = new Promise((_, reject) => { abortHandler = () => reject(combined.reason); combined.addEventListener('abort', abortHandler, { once: true }); });
-      const generated = Promise.resolve().then(async () => {
+      const generate = async system => {
         combined.throwIfAborted();
-        if (this.replyProvider) return this.replyProvider({ system: systemPrompt, messages: content, signal: combined, maxTokens: this.replyTokens });
+        if (this.replyProvider) return this.replyProvider({ system, messages: content, signal: combined, maxTokens: this.replyTokens });
         const response = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
           method: 'POST', redirect: 'error', signal: combined,
           headers: { authorization: `Bearer ${this.config.apiKey}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: this.config.model, messages: [{ role: 'system', content: systemPrompt }, ...content], thinking: { type: 'disabled' }, stream: false, max_tokens: this.replyTokens }),
+          body: JSON.stringify({ model: this.config.model, messages: [{ role: 'system', content: system }, ...content], thinking: { type: 'disabled' }, stream: false, max_tokens: this.replyTokens }),
         });
         if (!response.ok) throw new Error(`私信模型请求失败（HTTP ${response.status}）。`);
         const data = await response.json(), choice = data?.choices?.[0];
         if (choice?.message?.tool_calls?.length || choice?.finish_reason !== 'stop') { this.usageLedger?.record({ source: this.source || 'api', kind: usageKind, model: this.config.model, usage: data.usage }); throw new Error('私信模型响应未完整结束，未发送。'); }
         return { text: choice?.message?.content, usage: data.usage };
-      });
-      const result = await Promise.race([generated, cancelled]);
-      this.usageLedger?.record({ source: this.source || 'api', kind: usageKind, model: this.config.model, usage: result?.usage });
+      };
+      const record = value => this.usageLedger?.record({ source: this.source || 'api', kind: usageKind, model: this.config.model, usage: value?.usage });
+      let result = await Promise.race([generate(systemPrompt), cancelled]);
+      record(result);
+      // 认不出具体专名时模型只吐一个查询标记：替它查一次，再让它带着资料重答一轮。
+      // 查不到/超时/引擎缺失都按「没查到」继续，绝不因此挡住这条回复。
+      const wanted = searchable ? SEARCH_MARKER.exec(String(result?.text ?? ''))?.[1] : undefined;
+      if (wanted !== undefined) {
+        const query = sanitizeSearchQuery(wanted);
+        let found = null;
+        if (query) { try { found = await this.searchProvider(query, { signal: combined }); } catch { found = null; } }
+        combined.throwIfAborted();
+        this.lastWebLookup = { query, found: Boolean(found), itemCount: Array.isArray(found?.items) ? found.items.length : 0, at: new Date().toISOString() };
+        result = await Promise.race([generate(systemPrompt + formatLookupEvidence(found)), cancelled]);
+        record(result);
+      }
       combined.throwIfAborted();
       if (result?.tool_calls?.length || result?.toolCalls?.length) throw new Error('私信回复提供器返回了工具调用，未发送。');
       const incomingForOutput = pendingSet ? messages.filter(item => pendingSet.has(item.id) && item.sender === 'incoming') : messages.filter(item => item.sender === 'incoming');

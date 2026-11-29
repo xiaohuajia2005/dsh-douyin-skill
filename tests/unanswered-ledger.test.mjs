@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import {
   contentOf, unresolvedManual, autoPendingCount, unansweredReason,
   messageKind, unansweredRecordId, unansweredItems, unansweredSnapshot, unansweredPreview,
+  backlogRetryStep, backlogNeedsReview, backlogContactReason, BACKLOG_RETRY_CAP, BACKLOG_REVIEW_PAUSE_MS,
 } from '../evidence/unanswered-ledger.mjs';
 import { messageContent } from '../evidence/fingerprint.mjs';
 
@@ -121,4 +122,51 @@ test('U11 unansweredPreview 有正文取第一条并截断，没正文如实说�
     { preview: null, previewNote: '本地没有这条消息的可显示内容，未做识别或猜测。' });
   assert.deepEqual(unansweredPreview(null),
     { preview: null, previewNote: '本地没有这条消息的可显示内容，未做识别或猜测。' });
+});
+
+test('U12 积压重试按指数退避，5 分钟封顶', () => {
+  const now = Date.parse('2026-11-23T12:00:00.000Z');
+  const wait = count => (Date.parse(backlogRetryStep({ retryCount: count, state: 'waiting' }, now).nextRetryAt) - now) / 1000;
+  assert.equal(wait(0), 5, '第一次等 5 秒');
+  assert.equal(wait(1), 10);
+  assert.equal(wait(4), 80);
+  assert.equal(wait(6), 300, '第 7 次就到 5 分钟');
+  assert.equal(wait(10), 300, '之后一直是 5 分钟，不再变长');
+});
+
+test('U13 到上限转为人工核对：间隔降到 6 小时，只报一次', () => {
+  const now = Date.parse('2026-11-23T12:00:00.000Z');
+  const step = backlogRetryStep({ retryCount: BACKLOG_RETRY_CAP - 1, state: 'waiting' }, now);
+  assert.equal(step.retryCount, BACKLOG_RETRY_CAP);
+  assert.equal(step.state, 'needs-review');
+  assert.equal(step.needsReview, true);
+  assert.equal(step.firstNotice, true, '第一次到上限要报事件');
+  assert.equal(Date.parse(step.nextRetryAt) - now, BACKLOG_REVIEW_PAUSE_MS);
+  assert.equal(BACKLOG_REVIEW_PAUSE_MS, 6 * 60 * 60 * 1000);
+});
+
+test('U14 已经进入人工核对后不再重复通知，计数也不会越界', () => {
+  const now = Date.parse('2026-11-23T12:00:00.000Z');
+  const again = backlogRetryStep({ retryCount: BACKLOG_RETRY_CAP, state: 'needs-review' }, now);
+  assert.equal(again.firstNotice, false, '重复暂停不刷事件');
+  assert.equal(again.retryCount, BACKLOG_RETRY_CAP, '计数封顶，不会无限增长');
+  assert.equal(again.state, 'needs-review');
+});
+
+test('U15 计数缺失或异常时按第一次处理，不跳到人工核对', () => {
+  for (const value of [undefined, null, -3, 1.5, '7']) {
+    const step = backlogRetryStep({ retryCount: value }, Date.now());
+    assert.equal(step.retryCount, 1, `retryCount=${String(value)} 归一为 1`);
+    assert.equal(step.state, 'waiting');
+    assert.equal(step.firstNotice, false);
+  }
+  assert.equal(backlogRetryStep(undefined, Date.now()).retryCount, 1, '整个队列缺失也不崩');
+});
+
+test('U16 会话文案区分"正在自动整理"和"需人工核对"', () => {
+  assert.equal(backlogContactReason({ autoBacklog: { state: 'waiting', retryCount: 3 } }), '正在自动整理待答。');
+  assert.equal(backlogContactReason({ autoBacklog: { state: 'needs-review', retryCount: 20 } }), '有旧消息一直等不到可靠证据，需人工核对。');
+  assert.equal(backlogContactReason({}), '正在自动整理待答。');
+  assert.equal(backlogNeedsReview({ autoBacklog: { state: 'needs-review' } }), true);
+  assert.equal(backlogNeedsReview(null), false);
 });

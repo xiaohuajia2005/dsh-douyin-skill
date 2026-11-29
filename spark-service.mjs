@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { allowedWindow, validateVideoPolicy } from './video-limits.mjs';
 import { messageFingerprint } from './chat-message.mjs';
-import { analyzeConversationDay } from './chat-browser.mjs?v=9';
+import { analyzeConversationDay } from './chat-browser.mjs?v=12';
 import { OutboundCoordinator } from './outbound-send.mjs';
 import { SparkAgent } from './spark-agent.mjs?v=9';
 import { loadApiConfig, redact } from './api-agent.mjs';
@@ -285,7 +285,10 @@ export class SparkService {
     this.closed = true;
     if (this.runId && this.worker()?.owned) this.halt('当前续火花入口已关闭。');
     await this.active?.catch(() => {});
-    while (this.starting) await new Promise(resolve => setTimeout(resolve, 20));
+    // 这里以前是没有上限的 while (this.starting)：启动卡在页面操作上时，这句会把 DSH 退出一起拖住，
+    // Windows 5 秒判未响应后强杀，正在写的状态文件停在半截。给个死线，超时就交还控制权。
+    const idleDeadline = Date.now() + 1100;
+    while (this.starting && Date.now() < idleDeadline) await new Promise(resolve => setTimeout(resolve, 20));
     if (this.runId) this.releaseWorker();
   }
 }

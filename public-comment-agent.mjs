@@ -1,6 +1,6 @@
 import { watchDecisionMessages } from './api-agent.mjs?v=9';
 import { videoImageParts } from './video-storyboard.mjs';
-import { validateCommentText } from './autonomous-comments.mjs?v=9';
+import { validateCommentText } from './autonomous-comments.mjs?v=10';
 
 export const PUBLIC_COMMENT_PROMPT = `你是大肥鱼，一个 AI 助手。只根据本次抖音作品的实际采样画面、标题和作者，生成一条简短、有具体内容的公开评论；没有足够内容可说就放弃。
 输出一个 JSON 对象，格式 {"text":"评论正文"}，放弃时 {"text":null}。最多200字，不输出工具调用或其他字段。不要假装看完整条或听到声音，不编造经历、关系和事实，不冒充用户或真人。不要输出@、链接、个人资料、私信内容、凭据或现实承诺。

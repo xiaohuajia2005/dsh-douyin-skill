@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=9';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=12';
 import { createMemeWiki } from './meme-wiki.mjs';
 import { loadApiConfig, redact } from './api-agent.mjs';
 import { messageFingerprint, messageContent, messageWatermark, compareMessageWatermark, isOpenBacklogRecord, mapBacklogMessages, backlogOutgoingReadback, validBacklogQualification, qualifyNativeUnanswered } from './chat-message.mjs';
@@ -16,9 +16,21 @@ import { GroupVideoInbox } from './group-video-inbox.mjs';
 import { InboundShareLog } from './inbound-shares.mjs';
 import { MemoryStar } from './memory-star.mjs';
 import { buildReplyTiming } from './service/reply-timing.mjs';
+import { createShutdownBudget } from './service/shutdown-budget.mjs';
+import { shutdownAbortError, markBrowserGone, isRecoverableStart } from './service/browser-session.mjs';
+import { recentOutgoingTexts, repeatedTexts, repeatSkipStep, repeatGaveUp } from './service/proactive-repeat.mjs';
+import { greetEligibility, buildGreetMessages, describeGreetSkip } from './service/proactive-context.mjs';
+import { greetAuditDue, buildGreetAudit, describeGreetAudit, GREET_AUDIT_FILE } from './service/greet-audit.mjs';
+import { localDay, localStamp } from './service/event-time.mjs';
+import { takeRescanRequest, restoreRescanRequest, recordRescan } from './service/run-marker.mjs';
+import { requestContactResume, takeContactResumeRequests } from './service/resume-request.mjs';
+import { requestUnansweredHandled, takeUnansweredRequests, readUnansweredRequests } from './service/unanswered-request.mjs';
+import { normalizeUnansweredSelection, inspectUnansweredSelection, settleUnansweredSelection } from './service/unanswered-selection.mjs';
+import { collectRescanFindings, formatRescan } from './service/rescan-findings.mjs';
 import {
   contentOf, unresolvedManual, autoPendingCount, unansweredReason, messageKind,
   unansweredRecordId, unansweredItems, unansweredSnapshot, unansweredPreview,
+  backlogRetryStep, backlogContactReason,
 } from './evidence/unanswered-ledger.mjs';
 import { recoveryEvidence, recoverableIncoming } from './evidence/recovery.mjs';
 import { referencedSharedWork } from './evidence/shared-work-ref.mjs';
@@ -27,7 +39,9 @@ import {
   validatePolicy, messagesOf, assertConversationSnapshot, verifiedAuthorizedContact,
 } from './evidence/session-guard.mjs';
 import { acquireStateLock, processAlive as alive } from './service/state-lock.mjs';
+import { limitReadsPerPoll } from './service/poll-throttle.mjs';
 import { composerGuard } from './chat/composer-guard.mjs';
+import { shouldLogCatchUpSkip } from './chat/catchup-notice.mjs';
 
 const basePolicy = () => ({ version: 1, enabled: false, allowlist: [], dailyReplyLimit: null });
 const dayKey = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
@@ -41,7 +55,7 @@ function initialize(file, value) { fs.mkdirSync(path.dirname(file), { recursive:
 function recentEvents(file) {
   if (!fs.existsSync(file)) return [];
   const descriptor = fs.openSync(file, 'r');
-  try { const size = fs.fstatSync(descriptor).size; const length = Math.min(size, 65_536); const buffer = Buffer.alloc(length); fs.readSync(descriptor, buffer, 0, length, size - length); const lines = buffer.toString('utf8').split('\n'); if (size > length) lines.shift(); return lines.filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } }).slice(-30); }
+  try { const size = fs.fstatSync(descriptor).size; const length = Math.min(size, 65_536); const buffer = Buffer.alloc(length); fs.readSync(descriptor, buffer, 0, length, size - length); const lines = buffer.toString('utf8').split('\n'); if (size > length) lines.shift(); return lines.filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } }).slice(-30).map((event) => ({ ...event, localAt: event.localAt ?? localStamp(event.at), day: event.day ?? localDay(event.at) })); }
   finally { fs.closeSync(descriptor); }
 }
 
@@ -69,6 +83,10 @@ export class ChatService {
     this.logFile = path.join(stateDir, 'chat-events.jsonl');
     this.proactiveFile = path.join(stateDir, 'proactive-chat.json');
     this.proactiveStateFile = path.join(stateDir, 'proactive-chat-state.json');
+    // 每日问候覆盖审计：22 点把「每位好友今天联系上了没有」落一份账。
+    this.greetAuditFile = path.join(stateDir, GREET_AUDIT_FILE);
+    this.lastGreetAudit = null;
+    this.greetAuditRecord = null;
     this.trendsFile = path.join(stateDir, 'chat-trends.md');
     this.trendsConfigFile = path.join(stateDir, 'trends-refresh.json');
     this.trendsAutoFile = path.join(stateDir, 'chat-trends-auto.json');
@@ -81,11 +99,13 @@ export class ChatService {
     this.memory = new MemoryStar({ file: path.join(stateDir, 'memory-star.json'), summaryFile: path.join(stateDir, 'memory-star.md'), htmlFile: path.join(stateDir, 'memory-star.html'), maxFactsPerContact: this.memorySettings.maxFactsPerContact, forgetAfterDays: this.memorySettings.forgetAfterDays });
     this.backfillFile = path.join(stateDir, 'memory-backfill.json');
     this.lastProactiveCheckAt = 0;
+    // 同一个原因只记一次，别让"今天没问候"的理由每 5 分钟刷一遍日志。
+    this.proactiveSkipNoted = new Map();
     this.lockFile = path.join(stateDir, 'chat-loop.lock'); this.stopFile = path.join(stateDir, 'chat-stop.request.json'); this.guardFile = path.join(stateDir, 'chat-control.guard');
     this.policy = validatePolicy(load(this.policyFile, basePolicy()));
     this.watermarks = load(this.watermarkFile, { version: 1, contacts: {}, days: {} });
     this.running = false; this.busy = false; this.timer = null; this.abort = null; this.starting = null; this.runId = null; this.heartbeat = null; this.ownershipLost = false;
-    this.pollRequested = false; this.pollScheduled = null; this.incomingPriority = new Set(); this.incomingUnsubscribe = null; this.notificationsTask = null; this.notificationCleanup = null; this.lastFullScanAt = 0; this.unreadProbeUnavailable = false;
+    this.pollRequested = false; this.pollScheduled = null; this.incomingPriority = new Set(); this.incomingUnsubscribe = null; this.notificationsTask = null; this.notificationCleanup = null; this.lastFullScanAt = 0; this.unreadProbeUnavailable = false; this.pollCursor = 0;
     this.events = [];
     this.replyQualifications = new Map(); this.supersededQualifications = new Map();
     this.groupVideos = groupVideoInbox ?? (typeof observeSharedWork === 'function' && videoLimits && typeof agent.inspectSharedVideo === 'function' ? new GroupVideoInbox({ stateDir }) : null);
@@ -164,12 +184,25 @@ export class ChatService {
   }
 
   log(type, value = {}) {
-    const event = redact({ at: new Date().toISOString(), type, ...value }, [this.config?.apiKey]);
+    const at = new Date().toISOString();
+    // localAt/day 是给人读的：面板回填最近 30 条事件时横跨两天，只有裸 ISO 会被当成同一场会话。
+    const event = redact({ at, localAt: localStamp(at), day: localDay(at), type, ...value }, [this.config?.apiKey]);
     fs.mkdirSync(this.stateDir, { recursive: true });
     fs.appendFileSync(this.logFile, `${JSON.stringify(event)}\n`, { mode: 0o600 });
     this.events.push(event); if (this.events.length > 100) this.events.shift();
   }
   persist() { if (this.ownershipLost) throw new Error('回复进程已失去锁，未覆盖其他入口的水位。'); if (this.runId) this.assertOwned(); save(this.watermarkFile, this.watermarks); }
+  // 上次进程被 Windows 判未响应强杀时，卸载没跑，水位停在死之前那一刻。
+  // 重启建立的基线会把这些漏掉的消息一并标成 seen，从外面看就是"消息消失了"。
+  // 所以这种情况下先把差额捞出来记一条事件 + 进自检报告；是否补答交人工，不自动重发。
+  reportStartupRescan(report = {}) {
+    const uncertain = Object.values(this.watermarks.contacts || {}).filter(mark => mark?.status === 'delivery-uncertain').length;
+    const summary = formatRescan({ contacts: report.contacts || 0, findings: report.findings || 0, uncertain, failed: report.failed || 0 });
+    const items = Array.isArray(report.items) ? report.items.slice(0, 8) : [];
+    this.log('startup.rescan', { kind: 'unclean-exit', ...summary, items });
+    recordRescan({ ...summary, items });
+    return summary;
+  }
   refreshAuthorizedContact(stored, verified) {
     if (JSON.stringify(stored) === JSON.stringify(verified)) return stored;
     return this.control(() => {
@@ -223,6 +256,10 @@ export class ChatService {
     this.heartbeat = setInterval(() => {
       try {
         this.assertOwned();
+        // 别的入口投递的"解除暂停"在这里落地：1 秒内生效，不需要停服务。
+        this.applyContactResumeRequests();
+        // 同一批投递机制也承担"标记遗留待处理消息"。
+        this.applyUnansweredRequests();
         const request = load(this.stopFile, null);
         if (request?.targetRunId === this.runId && (this.running || this.starting)) this.stop({preservePending:request.preservePending===true,reason:request.reason});
         if (this.runId) this.control(() => { this.assertOwned(); save(this.lockFile, { pid: process.pid, runId: this.runId, heartbeatAt: new Date().toISOString(), status: this.running ? 'running' : this.starting ? 'starting' : 'stopping' }); });
@@ -240,33 +277,82 @@ export class ChatService {
     const worker = this.worker();
     const sharedVideos = this.groupVideos?.state() || (fs.existsSync(path.join(this.stateDir, 'group-video-inbox.json')) ? new GroupVideoInbox({ stateDir: this.stateDir }).state() : undefined);
     if (!worker?.owned) { this.policy = validatePolicy(load(this.policyFile, this.policy)); this.watermarks = load(this.watermarkFile, this.watermarks); this.events = recentEvents(this.logFile); }
-    const contacts=Object.entries(this.watermarks.contacts).filter(([id])=>this.policy.allowlist.some(item=>item.id===id)).map(([id,mark])=>({id,status:mark.status==='inflight'&&worker?.alive?'inflight':['inflight','delivery-uncertain'].includes(mark.status)?'auto-readback':mark.status,reason:mark.accountActionRequired?mark.reason||'':mark.identityReviewRequired?'会话身份暂未重新核实，正在等待。':autoPendingCount(mark)?'正在自动整理待答。':mark.reason||'',...(mark.identityReviewRequired?{identityReviewRequired:true}:{}),pending:mark.pending||null,unanswered:mark.unanswered||[],lastCheckedAt:mark.lastCheckedAt,recovery:{pendingManualCount:unresolvedManual(mark),requiresUserAction:mark.accountActionRequired===true,autoPendingCount:autoPendingCount(mark),autoRetryCount:autoPendingCount(mark)?mark.autoBacklog?.retryCount||0:0,recoverableCount:mark.recoveryQueue||mark.pending?.restartAllowed?1:0}}));
-    return { running: this.running || Boolean(worker?.alive && worker.status === 'running'), starting: Boolean(this.starting || worker?.status === 'starting'), busy: this.busy || sharedVideos?.running === true, worker, coordination: { protocol: 'guard-v1', guardPresent: fs.existsSync(this.guardFile) }, pollSeconds: this.pollIntervalMs / 1000, fullScanSeconds: this.fullScanIntervalMs / 1000, replyTokens: this.agent.replyTokens ?? 512, policy: this.policy, daily: { date: dayKey(), requests: this.watermarks.days[dayKey()] ?? 0, limit: null, remaining: null },contacts,recovery:{pendingManualCount:contacts.reduce((sum,item)=>sum+item.recovery.pendingManualCount,0),requiresUserAction:contacts.some(item=>item.recovery.requiresUserAction),autoPendingCount:contacts.reduce((sum,item)=>sum+item.recovery.autoPendingCount,0),autoRetryCount:contacts.reduce((sum,item)=>sum+item.recovery.autoRetryCount,0),recoverableCount:contacts.reduce((sum,item)=>sum+item.recovery.recoverableCount,0)}, ...(sharedVideos ? { sharedVideos } : {}), events: this.events.slice(-30) };
+    const contacts=Object.entries(this.watermarks.contacts).filter(([id])=>this.policy.allowlist.some(item=>item.id===id)).map(([id,mark])=>({id,status:mark.status==='inflight'&&worker?.alive?'inflight':['inflight','delivery-uncertain'].includes(mark.status)?'auto-readback':mark.status,reason:mark.accountActionRequired?mark.reason||'':mark.identityReviewRequired?'会话身份暂未重新核实，正在等待。':autoPendingCount(mark)?backlogContactReason(mark):mark.reason||'',...(mark.identityReviewRequired?{identityReviewRequired:true}:{}),pending:mark.pending||null,unanswered:mark.unanswered||[],lastCheckedAt:mark.lastCheckedAt,recovery:{pendingManualCount:unresolvedManual(mark),requiresUserAction:mark.accountActionRequired===true,autoPendingCount:autoPendingCount(mark),autoRetryCount:autoPendingCount(mark)?mark.autoBacklog?.retryCount||0:0,recoverableCount:mark.recoveryQueue||mark.pending?.restartAllowed?1:0}}));
+    const audit = this.lastGreetAudit ?? load(this.greetAuditFile, null);
+    return { running: this.running || Boolean(worker?.alive && worker.status === 'running'), starting: Boolean(this.starting || worker?.status === 'starting'), busy: this.busy || sharedVideos?.running === true, worker, coordination: { protocol: 'guard-v1', guardPresent: fs.existsSync(this.guardFile) }, pollSeconds: this.pollIntervalMs / 1000, fullScanSeconds: this.fullScanIntervalMs / 1000, replyTokens: this.agent.replyTokens ?? 512, policy: this.policy, daily: { date: dayKey(), requests: this.watermarks.days[dayKey()] ?? 0, limit: null, remaining: null },contacts,recovery:{pendingManualCount:contacts.reduce((sum,item)=>sum+item.recovery.pendingManualCount,0),requiresUserAction:contacts.some(item=>item.recovery.requiresUserAction),autoPendingCount:contacts.reduce((sum,item)=>sum+item.recovery.autoPendingCount,0),autoRetryCount:contacts.reduce((sum,item)=>sum+item.recovery.autoRetryCount,0),recoverableCount:contacts.reduce((sum,item)=>sum+item.recovery.recoverableCount,0)}, ...(sharedVideos ? { sharedVideos } : {}), ...(audit ? { greetAudit: { ...audit, text: describeGreetAudit(audit) } } : {}), events: this.events.slice(-30) };
   }
   unanswered() {
-    const policy=validatePolicy(load(this.policyFile,this.policy)),watermarks=load(this.watermarkFile,this.watermarks),records=unansweredItems(watermarks,policy).filter(entry=>isOpenBacklogRecord(entry.item));
+    const policy=validatePolicy(load(this.policyFile,this.policy)),watermarks=load(this.watermarkFile,this.watermarks);
+    // 已经提交、还没被运行进程执行的标记，先从列表里摘掉：否则用户点完再刷新，
+    // 看到它们还在，会以为没生效（执行最多晚一秒）。
+    let requested=new Set();
+    try{requested=new Set(readUnansweredRequests(this.stateDir).flatMap(item=>item.recordIds));}catch{/* 读不到待执行请求就当没有，列表照常给。 */}
+    const records=unansweredItems(watermarks,policy).filter(entry=>isOpenBacklogRecord(entry.item)&&!requested.has(entry.recordId));
     records.sort((left,right)=>(Date.parse(left.item.at||left.item.skippedAt)||0)-(Date.parse(right.item.at||right.item.skippedAt)||0)||left.recordId.localeCompare(right.recordId));
     const items=records.map(({contact,item,recordId})=>{const preview=unansweredPreview(item),types=[...new Set((item.incoming||[]).map(messageKind))];return{recordId,contactId:contact.id,contactName:contact.name||'许可会话',at:Number.isFinite(Date.parse(item.at||item.skippedAt))?new Date(item.at||item.skippedAt).toISOString():null,reason:redact(unansweredReason(item),[this.config?.apiKey]).slice(0,200),phase:item.phase||'unknown',messageCount:Array.isArray(item.incoming)?item.incoming.length:0,types,...preview,canResolve:true};});
     return{protocol:'chat-unanswered-v1',checkedAt:new Date().toISOString(),count:items.length,snapshot:unansweredSnapshot(records),items};
   }
+  // 已经提交、还没被运行进程执行的记录：列表要摘掉，快照也要按同一口径算。
+  pendingUnansweredIds() {
+    try { return new Set(readUnansweredRequests(this.stateDir).flatMap(item => item.recordIds)); } catch { return new Set(); }
+  }
+  // 「标记为已处理」也不再要求先停止自动回复（2026-11-27）。
+  // 校验用磁盘上的当前列表（界面看到的就是它算出来的）；执行分三路：
+  //   本进程持锁 → 直接改内存；锁在别的进程 → 落请求文件，1 秒心跳执行；没人在跑 → 老路径。
   markUnansweredHandled({recordIds,snapshot}={}) {
-    if(this.running||this.starting||this.busy||this.worker()?.alive)throw Object.assign(new Error('请先停止自动回复，再标记待处理消息。'),{status:409});
-    if(!Array.isArray(recordIds)||!recordIds.length||recordIds.length>200||recordIds.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))||new Set(recordIds).size!==recordIds.length)throw Object.assign(new Error('待处理消息标识无效。'),{status:400});
-    if(snapshot!==undefined&&(typeof snapshot!=='string'||!/^[a-f0-9]{64}$/.test(snapshot)))throw Object.assign(new Error('待处理消息快照无效。'),{status:400});
-    if(recordIds.length>1&&snapshot===undefined)throw Object.assign(new Error('批量处理必须核对当前列表快照。'),{status:400});
-    return this.control(()=>{
-      this.policy=validatePolicy(load(this.policyFile,this.policy));this.watermarks=load(this.watermarkFile,this.watermarks);
-      const all=unansweredItems(this.watermarks,this.policy),byId=new Map(all.map(entry=>[entry.recordId,entry])),targets=recordIds.map(id=>byId.get(id));
-      if(targets.some(entry=>!entry))throw Object.assign(new Error('待处理消息不存在或已更新，请刷新列表。'),{status:404});
-      const unresolved=targets.filter(entry=>isOpenBacklogRecord(entry.item));
-      if(!unresolved.length)return{resolved:0,alreadyHandled:true,checkedAt:new Date().toISOString()};
-      if(snapshot!==undefined&&snapshot!==unansweredSnapshot(all))throw Object.assign(new Error('待处理列表已变化，请刷新后确认；新到达的消息不会被本次处理。'),{status:409});
-      const at=new Date().toISOString();
-      for(const {item} of unresolved){item.handledByUserAt=at;item.handledBy='user';item.handledMethod='mark-handled-no-resend';item.handledNote='用户在当前界面标为已处理，不补发。';}
-      save(this.watermarkFile,this.watermarks);
-      this.log('unanswered.marked_handled',{recipientIds:[...new Set(unresolved.map(entry=>entry.contact.id))],recordIds,count:unresolved.length,method:'mark-handled-no-resend'});
-      return{resolved:unresolved.length,alreadyHandled:false,checkedAt:at};
+    const input = normalizeUnansweredSelection({ recordIds, snapshot });
+    const view = { policy: validatePolicy(load(this.policyFile, this.policy)), watermarks: load(this.watermarkFile, this.watermarks) };
+    const checked = inspectUnansweredSelection(view, input, { excluded: this.pendingUnansweredIds() });
+    if (checked.alreadyHandled) return { resolved: 0, alreadyHandled: true, checkedAt: new Date().toISOString() };
+    const worker = this.worker();
+    if (this.runId && worker?.owned === true && worker.pid === process.pid) {
+      return this.control(() => { this.assertOwned();
+        const fresh = inspectUnansweredSelection({ policy: this.policy, watermarks: this.watermarks }, input, { excluded: this.pendingUnansweredIds() });
+        if (fresh.alreadyHandled) return { resolved: 0, alreadyHandled: true, checkedAt: new Date().toISOString() };
+        const settled = settleUnansweredSelection(fresh.unresolved); this.persist();
+        this.log('unanswered.marked_handled', { recipientIds: settled.contacts, recordIds: input.recordIds, count: settled.count, method: 'mark-handled-no-resend', scope: 'in-process' });
+        return { resolved: settled.count, alreadyHandled: false, checkedAt: settled.at };
+      });
+    }
+    if (worker?.alive) {
+      const queued = requestUnansweredHandled(this.stateDir, input);
+      this.log('unanswered.enqueued', { recordIds: input.recordIds, count: checked.unresolved.length, pending: queued.pending, message: '标记已提交，回复进程会在一秒内执行；不需要停止自动回复。' });
+      return { resolved: 0, pending: true, accepted: checked.unresolved.length, checkedAt: new Date().toISOString(), message: '已提交，正在运行的回复进程会在一秒内标为已处理，不需要停止自动回复。' };
+    }
+    return this.control(() => {
+      const fresh = { policy: validatePolicy(load(this.policyFile, this.policy)), watermarks: load(this.watermarkFile, this.watermarks) };
+      const again = inspectUnansweredSelection(fresh, input, { excluded: this.pendingUnansweredIds() });
+      if (again.alreadyHandled) return { resolved: 0, alreadyHandled: true, checkedAt: new Date().toISOString() };
+      this.policy = fresh.policy; this.watermarks = fresh.watermarks;
+      const settled = settleUnansweredSelection(again.unresolved); this.persist();
+      this.log('unanswered.marked_handled', { recipientIds: settled.contacts, recordIds: input.recordIds, count: settled.count, method: 'mark-handled-no-resend', scope: 'idle' });
+      return { resolved: settled.count, alreadyHandled: false, checkedAt: settled.at };
     });
+  }
+  // 别的进程投递的标记请求，在心跳里执行：取走即删，所以只会执行一次。
+  applyUnansweredRequests() {
+    let requests;
+    try { requests = takeUnansweredRequests(this.stateDir); } catch { return 0; }
+    if (!requests.length) return 0;
+    try {
+      return this.control(() => { this.assertOwned();
+        let applied = 0;
+        for (const request of requests) {
+          let checked;
+          try { checked = inspectUnansweredSelection({ policy: this.policy, watermarks: this.watermarks }, request, { skipSnapshot: true }); }
+          catch (error) { this.log('unanswered.request_skipped', { recordIds: request.recordIds, status: error.status || 0, message: '列表里已经没有这些记录，本次标记未执行；请刷新后再选。' }); continue; }
+          if (checked.alreadyHandled) { this.log('unanswered.request_skipped', { recordIds: request.recordIds, status: 0, message: '这些消息已经标为已处理。' }); continue; }
+          const settled = settleUnansweredSelection(checked.unresolved); this.persist();
+          this.log('unanswered.marked_handled', { recipientIds: settled.contacts, recordIds: request.recordIds, count: settled.count, method: 'mark-handled-no-resend', scope: 'request' }); applied += 1;
+        }
+        return applied;
+      });
+    } catch (error) {
+      // 和解除暂停同一条纪律：失败也要把请求还回去，别让用户那一次点击凭空蒸发。
+      try { for (const request of requests) requestUnansweredHandled(this.stateDir, request); } catch { /* 还回去失败只能请用户重点一次。 */ }
+      if (error.code !== 'CHAT_CONTROL_BUSY') this.log('unanswered.request_failed', { count: requests.length, message: redact(error.message, [this.config?.apiKey]) });
+      return 0;
+    }
   }
   async listContacts({ signal } = {}) { return this.browser.listContacts({ signal }); }
   async prepareChat({ signal, automatic = false, authorizePrepare } = {}) {
@@ -320,7 +406,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=9').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=10').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {
@@ -635,6 +721,11 @@ export class ChatService {
     const externalAbort = () => this.abort.abort(externalSignal.reason || new Error('启动任务已停止。'));
     if (externalSignal?.aborted) externalAbort(); else externalSignal?.addEventListener('abort', externalAbort, { once: true });
     const signal = this.abort.signal;
+    // 强杀后的第一次启动才重扫：水位还是死之前的，差额此刻还看得见。
+    const rescan = takeRescanRequest();
+    // 重扫请求是"取走即消"的，所以启动没走完时必须还回去，见下方的 catch。
+    let rescanHandled = !rescan;
+    const rescanReport = { contacts: 0, findings: 0, failed: 0, items: [] };
     try {
       const contacts = await this.browser.listContacts({ signal, backgroundOnly: true }); signal.throwIfAborted();
       if (contacts.blocked || contacts.loginRequired || contacts.verificationRequired) throw new Error('抖音私信页面需要手动处理。');
@@ -643,10 +734,12 @@ export class ChatService {
         const current = contacts.contacts?.find((item) => item.id === stored.id);
         let contact = verifiedAuthorizedContact(stored, current);
         const old = this.watermarks.contacts[contact.id];
+        if (rescan) rescanReport.contacts += 1;
         // 旧发送不明仅进入自动读回，不据此重发。
-        if (old?.identityReviewRequired) { verifiedAllowlist.push(contact); continue; }
+        // 2026-11-27：上次因"身份未核对"暂停的，这次仍读一次核对。原来是直接 continue，
+        // 误停（页面在两次读之间被切走）就永远停着；现在三次都对不上才继续暂停。
         let snapshot;
-        try { snapshot = await this.browser.readConversation(contact.id, { allowed: true, signal, weak: ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind), backgroundOnly: true }); }
+        try { snapshot = await this.readConversationWithIdentityRetry(contact, { signal }); }
         catch (error) {
           signal.throwIfAborted();
           if (error.code !== 'CHAT_CONVERSATION_IDENTITY_MISMATCH') throw error;
@@ -656,7 +749,16 @@ export class ChatService {
           continue;
         }
         signal.throwIfAborted();
+        if (old?.identityReviewRequired) this.log('contact.identity_self_healed', { recipientId: contact.id, message: '上次因会话身份未核对而暂停，这次核对一致，已自动恢复。' });
         const messages = messagesOf(snapshot);
+        if (rescan) {
+          // 只统计"上次核对之后到达、却没进水位"的入站消息，陈年未答不算。
+          const found = collectRescanFindings(messages, old);
+          if (found.total) {
+            rescanReport.findings += found.total;
+            if (rescanReport.items.length < 8) rescanReport.items.push({ recipientId: contact.id, total: found.total, items: found.items });
+          }
+        }
         assertConversationSnapshot(contact, snapshot);
         contact = verifiedAuthorizedContact(contact, snapshot.contact);
         verifiedAllowlist.push(contact);
@@ -686,17 +788,22 @@ export class ChatService {
         this.persist(); save(this.policyFile, this.policy); save(this.lockFile, { pid: process.pid, runId: this.runId, heartbeatAt: new Date().toISOString(), status: 'running' });
       }); this.running = true;
       this.log('service.started', { message: '已建立现有消息基线，只回复此后新收到的私信。' });
+      // 重扫结果放在 service.started 之后：先说明"基线建好了"，再说明"上一轮漏了什么"。
+      if (rescan) { try { this.reportStartupRescan(rescanReport); rescanHandled = true; } catch (error) { this.log('startup.rescan_failed', { message: error?.message || String(error) }); } }
       if (schedule) this.startPolling();
       return this.state();
     } catch (error) {
       this.running = false; this.stopPolling(); this.policy.enabled = false;
-      const deferred = ['CHAT_FOREGROUND', 'BROWSER_NOT_RUNNING', 'CHAT_PAGE_NOT_OPEN', 'CHAT_PAGE_LEFT_DOUYIN'].includes(error.code);
+      const deferred = isRecoverableStart(markBrowserGone(error));
+      // 启动没走完就把重扫请求还回去：水位没被覆盖，差额还在，下次再扫。
+      // 不还的话，日常路径（开 DSH 时专用浏览器还没打开）会把它吞掉，重扫永远为 0 次。
+      if (rescan && !rescanHandled) { try { if (restoreRescanRequest()) this.log('startup.rescan_deferred', { code: error.code || '', message: '本次启动未完成基线核对，重扫请求已留到下次启动。' }); } catch { /* 还回去失败只影响下一轮明细，不影响启动。 */ } }
       this.log(deferred ? 'service.deferred' : 'service.start_failed', { code: error.code || '', message: error.message });
       throw error;
     }
     finally { externalSignal?.removeEventListener('abort', externalAbort); }
   }
-  stop({preservePending=false,reason='user-stop'}={}) {
+  stop({preservePending=false,reason='user-stop',keepBrowser=false}={}) {
     this.clearReplyQualifications();
     if(preservePending){try{const master=load(path.join(this.stateDir,'friend-interactions-policy.json'),{version:1,enabled:true});if(master?.version!==1||master.enabled!==true)preservePending=false;}catch{preservePending=false;}}
     if (this.ownershipLost) return this.state();
@@ -708,17 +815,98 @@ export class ChatService {
       return { ...this.state(), stopping: true, message: '已向当前回复进程发送停止请求。' };
     }
     if(!this.runId&&!preservePending)this.acquire();
-    this.stopContext={preservePending:preservePending===true,reason};if(this.runId){for(const mark of Object.values(this.watermarks.contacts)){delete mark.retry;if(!preservePending){if(mark.pending)mark.pending.restartAllowed=false;if(mark.recoveryQueue)mark.recoveryQueue.restartAllowed=false;}else if(mark.pending?.recoveryEvidence?.beforeDispatch===true&&['model','observing','superseded','outbound-wait','stopped-before-send'].includes(mark.pending.phase))allowMaintenanceRecovery(mark.pending);}this.persist();}this.running = false; this.stopPolling(); this.groupVideos?.interrupt();this.abort?.abort(new Error('用户停止私信自动回复。')); this.policy.enabled = false; this.log('service.stopped',{preservePending:preservePending===true,reason}); this.release(); return this.state();
+    this.stopContext={preservePending:preservePending===true,reason};if(this.runId){for(const mark of Object.values(this.watermarks.contacts)){delete mark.retry;if(!preservePending){if(mark.pending)mark.pending.restartAllowed=false;if(mark.recoveryQueue)mark.recoveryQueue.restartAllowed=false;}else if(mark.pending?.recoveryEvidence?.beforeDispatch===true&&['model','observing','superseded','outbound-wait','stopped-before-send'].includes(mark.pending.phase))allowMaintenanceRecovery(mark.pending);}this.persist();}this.running = false; this.stopPolling(); this.groupVideos?.interrupt();this.abort?.abort(keepBrowser?shutdownAbortError('DSH 正在退出，中止在途操作，专用浏览器保留。'):new Error('用户停止私信自动回复。')); this.policy.enabled = false; this.log('service.stopped',{preservePending:preservePending===true,reason}); this.release(); return this.state();
   }
+  // 手动解除暂停不再要求先停止自动回复（2026-11-27）。
+  // 原来走 withChatPaused：先停整个好友互动、等 worker 退场，再改水位。用户那边停不掉，
+  // 两处误停（谢太傅 / 阿瓦达啃大瓜）就永远解不开。现在分三条路：
+  //   1) 本进程正持有 worker 锁 → 直接改内存，1 毫秒内生效，不打断任何在途读取；
+  //   2) 锁在别的进程 → 落请求文件，由那边的 1 秒心跳取走执行；
+  //   3) 没人在跑 → 老路径：拿锁、改、放锁。
   resumeContact(id) {
-    if (this.running || this.starting || this.busy || this.worker()?.alive) throw new Error('请先停止自动回复，再人工解除联系人暂停。');
+    const policy = validatePolicy(load(this.policyFile, this.policy));
+    if (!policy.allowlist.some((item) => item.id === id)) throw new Error('联系人不在白名单。');
+    const worker = this.worker();
+    if (this.runId && worker?.owned === true && worker.pid === process.pid) {
+      this.resumePausedContactInPlace(id);
+      return this.state();
+    }
+    if (worker?.alive) {
+      // 只有"暂停这一个人"的意图被投递过去；不碰许可名单，也不碰别人的水位。
+      const queued = requestContactResume(this.stateDir, id);
+      this.log('contact.resume_requested', { recipientId: id, scope: 'worker', pending: queued.pending, message: '已提交解除暂停，正在运行的回复进程会在下一秒处理；不需要停止自动回复。' });
+      return { ...this.state(), resumePending: true, message: '已提交解除暂停，正在运行的回复进程会在下一秒处理，不需要停止自动回复。' };
+    }
     this.acquire();
-    try { this.control(() => { this.assertOwned(); this.policy = validatePolicy(load(this.policyFile, this.policy)); this.watermarks = load(this.watermarkFile, this.watermarks);
-      if (!this.policy.allowlist.some((item) => item.id === id)) throw new Error('联系人不在白名单。');
-      const mark = this.watermarks.contacts[id]; if (mark) {const at=new Date().toISOString();for(const item of mark.unanswered||[])if(!item.handledByUserAt)item.handledByUserAt=at;if(mark.pending)archivePending(mark,mark.pending,'用户明确核对后解除暂停，保留审计，不重发旧消息。',{handledByUserAt:at});if(mark.recoveryQueue)archivePending(mark,mark.recoveryQueue,'用户明确核对后结束恢复队列，不自动补发。',{handledByUserAt:at});delete mark.pending;delete mark.recoveryQueue;delete mark.retry;this.clearReplyQualifications();delete mark.identityReviewRequired;mark.status = 'ready'; mark.reason = ''; this.persist(); }
-    }); this.log('contact.manually_resolved', { recipientId: id, message: '用户确认已核对发送结果；下次启动将重新建立基线，不重发旧消息。' }); }
+    try { this.control(() => { this.assertOwned(); this.policy = policy; this.watermarks = load(this.watermarkFile, this.watermarks);
+      this.releasePausedContact(this.watermarks.contacts[id] ?? null, id);
+    }); }
     finally { this.release(); }
     return this.state();
+  }
+  // 正在发送时不能解除暂停：那一刻 pending 是发送凭据，清掉等于把一次在途发送的证据抹了。
+  // 这里不重读水位文件：持有 worker 锁时内存就是最新的，重读反而会丢掉尚未落盘的中间态。
+  resumePausedContactInPlace(id) {
+    const mark = this.watermarks.contacts?.[id] ?? null;
+    if (mark && (mark.status === 'inflight' || mark.pending?.phase === 'sending')) throw new Error('这条会话正在发送回复，等它结束后再解除暂停。');
+    this.control(() => { this.assertOwned(); this.releasePausedContact(mark, id); });
+  }
+  releasePausedContact(mark, id) {
+    const at = new Date().toISOString();
+    if (mark) {
+      for (const item of mark.unanswered || []) if (!item.handledByUserAt) item.handledByUserAt = at;
+      if (mark.pending) archivePending(mark, mark.pending, '用户明确核对后解除暂停，保留审计，不重发旧消息。', { handledByUserAt: at });
+      if (mark.recoveryQueue) archivePending(mark, mark.recoveryQueue, '用户明确核对后结束恢复队列，不自动补发。', { handledByUserAt: at });
+      delete mark.pending; delete mark.recoveryQueue; delete mark.retry; this.clearReplyQualifications();
+      delete mark.identityReviewRequired; mark.status = 'ready'; mark.reason = '';
+      this.persist();
+    }
+    this.log('contact.manually_resolved', { recipientId: id, message: mark ? '用户确认已核对发送结果；立即恢复这条会话的自动回复，不重发旧消息。' : '用户清掉了暂停标记；这条会话还没有水位，下次检查时按新基线处理。' });
+    return Boolean(mark);
+  }
+  // 别的进程投递过来的解除暂停，在心跳里执行。取走即删，所以只会执行一次。
+  applyContactResumeRequests() {
+    let requests;
+    try { requests = takeContactResumeRequests(this.stateDir); } catch { return 0; }
+    if (!requests.length) return 0;
+    try {
+      return this.control(() => {
+        this.assertOwned();
+        let applied = 0;
+        for (const request of requests) {
+          const mark = this.watermarks.contacts?.[request.recipientId];
+          if (!mark) { this.log('contact.resume_request_skipped', { recipientId: request.recipientId, message: '这条会话没有水位记录，跳过；下次检查会按新基线处理。' }); continue; }
+          if (mark.status === 'inflight' || mark.pending?.phase === 'sending') { this.log('contact.resume_request_deferred', { recipientId: request.recipientId, message: '这条会话正在发送，本次未解除；发送结束后再点一次解除暂停。' }); continue; }
+          this.releasePausedContact(mark, request.recipientId); applied += 1;
+        }
+        return applied;
+      });
+    } catch (error) {
+      // 不管哪种失败都先把请求还回去：控制锁被占只是"晚一秒"，
+      // 丢掉就等于用户那一次点击凭空蒸发，他又得回来重点一次。
+      try { for (const request of requests) requestContactResume(this.stateDir, request.recipientId); } catch { /* 还回去失败只能请用户重点一次。 */ }
+      if (error.code !== 'CHAT_CONTROL_BUSY') this.log('contact.resume_request_failed', { count: requests.length, message: redact(error.message, [this.config?.apiKey]) });
+      return 0;
+    }
+  }
+  // 会话身份核对失败先重试：页面在两次读之间被切走（本人点开另一个会话、脚本换页）
+  // 会读成"身份不一致"，一次就判暂停等于把正常会话误杀。三次都对不上才暂停。
+  async readConversationWithIdentityRetry(contact, { signal, attempts = 3, gapMs = 300 } = {}) {
+    const weak = ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind);
+    let failure = null, retried = 0;
+    for (let attempt = 0; attempt < Math.max(1, attempts); attempt += 1) {
+      if (attempt) { await new Promise((resolve) => setTimeout(resolve, gapMs)); signal?.throwIfAborted(); }
+      try {
+        const snapshot = await this.browser.readConversation(contact.id, { allowed: true, signal, weak, backgroundOnly: true });
+        if (retried) this.log('contact.identity_recheck_passed', { recipientId: contact.id, retried, message: `会话身份第 ${retried + 1} 次核对一致，不再暂停。` });
+        return snapshot;
+      } catch (error) {
+        if (error?.code !== 'CHAT_CONVERSATION_IDENTITY_MISMATCH') throw error;
+        failure = error; retried += 1;
+      }
+    }
+    if (retried > 1) this.log('contact.identity_recheck_failed', { recipientId: contact.id, retried, message: '连续多次核对会话身份都不一致，准备暂停这条会话。' });
+    throw failure ?? Object.assign(new Error('会话身份未通过核对。'), { code: 'CHAT_CONVERSATION_IDENTITY_MISMATCH' });
   }
 
   autoRecords(mark) { return (mark.unanswered || []).filter(isOpenBacklogRecord); }
@@ -733,8 +921,10 @@ export class ChatService {
   autoDue(mark) { return Boolean(mark && (this.autoRecords(mark).length || ['inflight', 'delivery-uncertain'].includes(mark.status) && mark.pending?.incoming?.length) && Date.now() >= (Date.parse(mark.autoBacklog?.nextRetryAt) || 0)); }
   backlogPause(mark, reason) {
     const queue = mark.autoBacklog ??= { version: 1, source: 'authorized-unsent-backlog-v1', retryCount: 0 };
-    queue.retryCount = Math.min(20, (queue.retryCount || 0) + 1); queue.state = 'waiting'; queue.reason = reason;
-    queue.nextRetryAt = new Date(Date.now() + Math.min(300_000, 5_000 * 2 ** Math.min(queue.retryCount - 1, 6))).toISOString();
+    const step = backlogRetryStep(queue);
+    queue.retryCount = step.retryCount; queue.state = step.state; queue.reason = reason; queue.nextRetryAt = step.nextRetryAt;
+    // 到上限说明一直等不到可靠证据：不再每 5 分钟无声重试，只报一次，交给人工核对；证据出现时仍会自动补答。
+    if (step.firstNotice) this.log('backlog.needs_review', { count: this.autoRecords(mark).length, reason: reason, message: '积压待答多次等不到可靠证据，已转为人工核对，重试间隔改为 6 小时。' });
     this.persist();
   }
   settleBacklog(record, messageId, method) {
@@ -934,10 +1124,13 @@ export class ChatService {
       this.persist(); this.log(notSent ? 'reply.not_sent' : 'delivery.uncertain', { recipientId: contact.id, failureCode: delivery?.failureCode || null, failureStage: delivery?.failureStage || null, failureDetail: delivery?.failureDetail ? redact(delivery.failureDetail, [this.config?.apiKey]).slice(0, 300) : null, reason: delivery?.reason ? redact(delivery.reason, [this.config?.apiKey]).slice(0, 300) : null }); return delivery;
     }
     mark.status = 'ready'; mark.reason = '';
-    if (imageDelivered) mark.context.push({ id: delivery.messageId, sender: 'outgoing', text: '', kind: 'image', media: { type: 'image', label: imageAsset.remark, understandingScope: 'confirmed-outgoing-public-sticker' } });
-    else if (reply.text) mark.context.push({ id: delivery.messageId, sender: 'outgoing', text: reply.text });
+    // 2026-11-23：自己刚发出去的消息也要带时间。少了它，问候的“静置多久”算不出结果，
+    // 会话列表也会显示成没有时间，后续读会话还要靠页面回填。
+    const sentAt = new Date().toISOString();
+    if (imageDelivered) mark.context.push({ id: delivery.messageId, sender: 'outgoing', text: '', sentAt, kind: 'image', media: { type: 'image', label: imageAsset.remark, understandingScope: 'confirmed-outgoing-public-sticker' } });
+    else if (reply.text) mark.context.push({ id: delivery.messageId, sender: 'outgoing', text: reply.text, sentAt });
     const emojiDelivery = delivery.emojiDelivery?.confirmed === true ? delivery.emojiDelivery : (!reply.text && delivery.media?.type === 'emoji' ? delivery : null);
-    if (emojiDelivery) mark.context.push({ id: emojiDelivery.messageId, sender: 'outgoing', text: '', kind: 'emoji', media: { type: 'emoji', label: reply.emojiName, understandingScope: 'confirmed-outgoing-native-emoji' } });
+    if (emojiDelivery) mark.context.push({ id: emojiDelivery.messageId, sender: 'outgoing', text: '', sentAt, kind: 'emoji', media: { type: 'emoji', label: reply.emojiName, understandingScope: 'confirmed-outgoing-native-emoji' } });
     mark.context = mark.context.slice(-30);
     mark.seen.push(delivery.messageId); delete mark.pending; this.persist();
     this.log('reply.sent', { recipientId: contact.id, text: imageDelivered ? '' : reply.text, ...(imageDelivered?{mediaType:'image'}:{}), messageId: delivery.messageId, usage: reply.usage }); return delivery;
@@ -979,7 +1172,7 @@ export class ChatService {
         const snapshot = await this.browser.readConversation(pending.id, { allowed: true, signal, weak: true, backgroundOnly: true });
         messages = messagesOf(snapshot).filter(message => ['incoming', 'outgoing'].includes(message.sender) && (message.text?.trim() || message.media?.summary));
       } catch (error) {
-        if (['CHAT_FOREGROUND', 'BROWSER_NOT_RUNNING', 'CHAT_PAGE_NOT_OPEN', 'CHAT_PAGE_LEFT_DOUYIN'].includes(error.code)) return;
+        if (isRecoverableStart(markBrowserGone(error))) return;
         throw error;
       }
       if (messages.length >= 3) {
@@ -1135,10 +1328,17 @@ export class ChatService {
     const state = load(this.proactiveStateFile, { version: 1, lastSentAt: null, contacts: {} });
     if (!state || state.version !== 1 || typeof state.contacts !== 'object') return;
     if (state.lastSentAt && now - Date.parse(state.lastSentAt) < Math.max(1, cfg.minGapMinutes) * 60_000) return;
+    if (!state.repeats || typeof state.repeats !== 'object') state.repeats = {};
+    // 补答窗口与 catch-up 用同一份配置：问候让路的时长必须与补答负责的时长严丝合缝，
+    // 否则中间会留下谁都不管的缝（四文鱼就是这样静默了三天的）。
+    const catchUpCfg = load(path.join(this.stateDir, 'chat-catchup.json'), { version: 1, maxAgeHours: 12 });
+    const catchUpHours = Math.max(1, Number(catchUpCfg?.maxAgeHours) || 12);
     const day = dayKey(), candidates = [];
     for (const contact of policy.allowlist) {
       signal.throwIfAborted();
       if (contact.identityVerified !== true) continue;
+      // 今天这一位已经因为逐字复读放弃过：不再读会话、不再调模型，直接放到明天。
+      if (repeatGaveUp(state.repeats[contact.id], day)) continue;
       const record = state.contacts[contact.id];
       if (record && record.day === day && Number(record.count) >= Math.max(1, cfg.perContactPerDay)) continue;
       const mark = this.watermarks.contacts?.[contact.id];
@@ -1149,11 +1349,13 @@ export class ChatService {
       const messages = messagesOf(snapshot);
       if (!messages.length) continue;
       const last = messages.at(-1);
-      // 每日问候不再要求最后一条必须是自己发的：只按最后一条的时间判断是否已静置够久。
-      const lastAt = Date.parse(last.sentAt || last.timestamp || '');
-      const idleHours = Math.max(0, Number(cfg.minIdleHours) || 0);
-      if (!Number.isFinite(lastAt) || now - lastAt < idleHours * 3_600_000) continue;
-      candidates.push({ contact, messages, lastAt: Number.isFinite(lastAt) ? lastAt : 0 });
+      // 问候前先认最后一条是谁发的：对方还有话没回时归补答管，问候不抢，
+      // 否则问候会退化成"隔了一小时才回对方上一句"。
+      const lastAt = last.sentAt || last.timestamp;
+      const eligibility = greetEligibility({ sender: last.sender, at: lastAt, now, minIdleHours: cfg.minIdleHours, catchUpMaxAgeHours: catchUpHours });
+      if (!eligibility.ok) { this.noteProactiveSkip(contact.id, describeGreetSkip(eligibility, { sender: last.sender, stamp: localStamp(lastAt), precision: last.dateEvidence?.precision })); continue; }
+      // stale-incoming：对方最后一条已超补答窗口。不再等回音，改为换话题重新开口。
+      candidates.push({ contact, messages, lastAt: Date.parse(last.sentAt || last.timestamp || '') || 0, staleIncoming: eligibility.code === 'stale-incoming' });
     }
     if (!candidates.length) return;
     candidates.sort((left, right) => left.lastAt - right.lastAt);
@@ -1175,11 +1377,34 @@ export class ChatService {
       catch (error) { this.log('proactive.media_skipped', { recipientId: target.contact.id, messageIds: [lastMediaMessage.id], reason: redact(String(error?.message || ''), [this.config?.apiKey]).slice(0, 300) }); }
     }
     const trends = this.currentTrends();
-    const proactiveKind = proactiveLast?.sender === 'incoming' ? 'reply-pending' : 'greet';
-    const proactiveLastText = String(proactiveLast?.text || proactiveLast?.media?.title || proactiveLast?.media?.type || '').replace(/[\u0000-\u001f\u007f]/gu, ' ').trim().slice(0, 200);
-    const reply = await this.agent.reply({ messages: proactiveRecent, mediaObservations: proactiveMedia, conversation: { displayName: target.contact.name, isGroup: target.contact.isGroup === true }, purpose: 'proactive', proactiveKind, proactiveLastText, memeContext: this.memeContextFor(proactiveRecent), trends, styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(target.contact.id, proactiveRecent), signal });
-    const texts = Array.isArray(reply?.texts) ? reply.texts.filter(text => typeof text === 'string' && text.trim()).slice(0, Math.max(1, Math.min(2, cfg.maxMessages))) : [];
-    if (!texts.length && !reply?.emojiName) return;
+    // 三种开场：接对方最后一句（reply-pending）、普通问候（greet）、
+    // 对方沉默太久后重新开口（stale-greet）。后者不能接旧话，正文仍是空的。
+    const proactiveKind = target.staleIncoming ? 'stale-greet' : proactiveLast?.sender === 'incoming' ? 'reply-pending' : 'greet';
+    // greet / stale-greet 只带对方时效内那一条。判定阶段已保证最后一条是本人发的，
+    // 若仍把最近对话整段喂进去，模型会顺着自己那条半截话续完，
+    // 观感就成了"问候在回复几天前的消息"。
+    const proactiveContext = proactiveKind !== 'reply-pending' ? buildGreetMessages(proactiveRecent, { now }) : proactiveRecent;
+    // 问候不把自己的上一句交给模板：那正是"像是在接旧话"的来源；
+    // 防复读另有 avoidTexts，那里才是逐字比对的依据。
+    const proactiveLastText = proactiveKind !== 'reply-pending' ? '' : String(proactiveLast?.text || proactiveLast?.media?.title || proactiveLast?.media?.type || '').replace(/[\u0000-\u001f\u007f]/gu, ' ').trim().slice(0, 200);
+    // 快照可能落后于刚落盘的那条：本地水位里最近发过的话也并进来，避免漏拦。
+    const targetMark = this.watermarks.contacts?.[target.contact.id];
+    const recentOutgoing = [...recentOutgoingTexts(target.messages, 30), ...recentOutgoingTexts(targetMark?.context, 30)].slice(-40);
+    const reply = await this.agent.reply({ messages: proactiveContext, mediaObservations: proactiveMedia, conversation: { displayName: target.contact.name, isGroup: target.contact.isGroup === true }, purpose: 'proactive', proactiveKind, proactiveLastText, avoidTexts: recentOutgoing, memeContext: this.memeContextFor(proactiveContext), trends, styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(target.contact.id, proactiveContext), signal });
+    const generated = Array.isArray(reply?.texts) ? reply.texts.filter(text => typeof text === 'string' && text.trim()).slice(0, Math.max(1, Math.min(2, cfg.maxMessages))) : [];
+    const repeats = repeatedTexts(generated, recentOutgoing);
+    const texts = generated.filter(text => !repeats.includes(text));
+    if (repeats.length) this.log('proactive.repeat_filtered', { recipientId: target.contact.id, code: 'PROACTIVE_REPEAT', repeated: repeats.map(text => text.slice(0, 120)), kept: texts.length });
+    if (!texts.length && !reply?.emojiName) {
+      // 整段都在复读：这次不发。同一天累计到上限就不再问候这一位，避免每 5 分钟空转。
+      if (repeats.length) {
+        const step = repeatSkipStep(state.repeats[target.contact.id], day);
+        state.repeats[target.contact.id] = step;
+        save(this.proactiveStateFile, state);
+        if (step.gaveUp) this.log('proactive.repeat_gave_up', { recipientId: target.contact.id, code: 'PROACTIVE_REPEAT', attempts: step.count, message: '今天这个会话的问候一直在重复旧话，已暂停到明天。' });
+      }
+      return;
+    }
     const currentPolicy = validatePolicy(load(this.policyFile, this.policy));
     if (!currentPolicy.enabled || !currentPolicy.allowlist.some(item => item.id === target.contact.id && matchesAuthorizedContact(target.contact, item))) return;
     const sent = [];
@@ -1187,7 +1412,7 @@ export class ChatService {
       signal.throwIfAborted();
       const result = await this.browser.sendMessage(target.contact.id, text, { allowed: true, expectedContact: target.contact, weak: true, backgroundOnly: true });
       if (result?.confirmed !== true) {
-        this.log('proactive.unconfirmed', { recipientId: target.contact.id, failureCode: result?.failureCode || null, reason: result?.reason ? redact(result.reason, [this.config?.apiKey]).slice(0, 300) : null });
+        this.log('proactive.unconfirmed', { recipientId: target.contact.id, kind: proactiveKind, failureCode: result?.failureCode || null, reason: result?.reason ? redact(result.reason, [this.config?.apiKey]).slice(0, 300) : null });
         break;
       }
       sent.push({ text, messageId: result.messageId });
@@ -1203,15 +1428,73 @@ export class ChatService {
     const previous = state.contacts[target.contact.id]?.day === day ? Number(state.contacts[target.contact.id]?.count) || 0 : 0;
     state.contacts[target.contact.id] = { day, count: previous + 1, lastSentAt: state.lastSentAt };
     save(this.proactiveStateFile, state);
-    this.log('proactive.sent', { recipientId: target.contact.id, items: sent.map(item => item.emoji ? { emoji: item.emoji } : { text: item.text }).slice(0, 3), messageIds: sent.map(item => item.messageId) });
+    this.log('proactive.sent', { recipientId: target.contact.id, kind: proactiveKind, contextMessages: proactiveContext.length, items: sent.map(item => item.emoji ? { emoji: item.emoji } : { text: item.text }).slice(0, 3), messageIds: sent.map(item => item.messageId), ...(target.staleIncoming ? { staleIncoming: true, message: '对方已超补答窗口，改为换话题重新开口。' } : {}) });
+  }
+  // 每日 22 点问候覆盖审计。
+  // 只做三件事：算清今天谁没联系上、把结果落一份账、给下一轮问候一次补救机会。
+  // 不在这里发送 —— 发送要过身份核对与许可闸门，那是 runProactiveChat 的职责。
+  runGreetAuditIfDue({ now = Date.now() } = {}) {
+    // 每轮轮询都会走到这里，审计记录只在第一次读盘，之后用内存里的那份。
+    const record = this.greetAuditRecord ?? (this.greetAuditRecord = load(this.greetAuditFile, null));
+    const due = greetAuditDue({ now, record });
+    if (!due.due) return null;
+    const defaults = { version: 1, enabled: true, perContactPerDay: 1, quietStartHour: 23, quietEndHour: 8, minIdleHours: 2, maxMessages: 2, minGapMinutes: 20 };
+    const cfg = { ...defaults, ...(load(this.proactiveFile, defaults) || {}) };
+    const quietAt = Number(cfg.quietStartHour) > Number(cfg.quietEndHour)
+      ? (due.hour >= Number(cfg.quietStartHour) || due.hour < Number(cfg.quietEndHour))
+      : (due.hour >= Number(cfg.quietStartHour) && due.hour < Number(cfg.quietEndHour));
+    const policy = validatePolicy(load(this.policyFile, this.policy));
+    const at = new Date(now).toISOString();
+    if (cfg.version !== 1 || cfg.enabled !== true || !policy.enabled || !readFriendInteractionsEnabled(this.stateDir)) {
+      const skipped = { version: 1, day: due.day, at, hour: due.hour, quiet: quietAt, disabled: true, total: 0, greeted: [], replied: [], missed: [], retryable: [], summary: '问候总开关、回复许可或好友互动已关闭，今天不审计覆盖。' };
+      save(this.greetAuditFile, skipped);
+      this.greetAuditRecord = skipped;
+      this.log('proactive.audit_disabled', { day: due.day, message: '问候总开关、回复许可或好友互动已关闭，今天不审计覆盖。' });
+      return null;
+    }
+    // 补答窗口与问候让路时长必须同源，否则又会留出"谁都不管"的缝。
+    const catchUpCfg = load(path.join(this.stateDir, 'chat-catchup.json'), { version: 1, maxAgeHours: 12 });
+    const catchUpHours = Math.max(1, Number(catchUpCfg?.maxAgeHours) || 12);
+    const audit = buildGreetAudit({
+      now, day: due.day, hour: due.hour, quiet: quietAt,
+      allowlist: policy.allowlist,
+      proactiveState: load(this.proactiveStateFile, { version: 1, contacts: {} }),
+      watermarks: this.watermarks,
+      minIdleHours: cfg.minIdleHours,
+      catchUpMaxAgeHours: catchUpHours,
+    });
+    save(this.greetAuditFile, audit);
+    this.greetAuditRecord = audit;
+    this.lastGreetAudit = audit;
+    this.log('proactive.audit', { day: audit.day, total: audit.total, greeted: audit.greeted.length, replied: audit.replied.length, missed: audit.missed.length, summary: audit.summary });
+    if (audit.missed.length) {
+      this.log('proactive.audit_missed', {
+        day: audit.day,
+        retryable: audit.retryable.length,
+        missed: audit.missed.map(item => ({ name: item.name, code: item.code, reason: item.reason })),
+        message: describeGreetAudit(audit),
+      });
+    }
+    // 22 点离静默还有一个小时：本可开口却没发的，立刻再跑一轮，不等 5 分钟节流。
+    if (!quietAt && audit.retryable.length) { this.lastProactiveCheckAt = 0; this.requestPoll(); }
+    return audit;
+  }
+  // 问候跳过原因只记一次：每 5 分钟一轮检查，同一句话反复刷进日志会盖掉真事件。
+  noteProactiveSkip(recipientId, reason) {
+    if (this.proactiveSkipNoted.get(recipientId) === reason) return;
+    this.proactiveSkipNoted.set(recipientId, reason);
+    this.log('proactive.skipped', { recipientId, reason });
   }
   // 判定「这条尾消息该不该补答」。纯读：不改 mark、不写日志、不占用尝试次数。
   catchUpEligible(contact, mark, messages) {
     // 只补「对方发来之后就再没有下文」的尾消息；太新交给正常流程，太旧不翻旧账。
-    const cfg = load(path.join(this.stateDir, 'chat-catchup.json'), { version: 1, maxAgeHours: 12, maxAttempts: 2, minAgeMinutes: 1 });
+    const cfg = load(path.join(this.stateDir, 'chat-catchup.json'), { version: 1, maxAgeHours: 12, maxAttempts: 2, minAgeMinutes: 1, minAttemptGapMinutes: 10 });
     const maxAgeMs = Math.max(1, Number(cfg?.maxAgeHours) || 12) * 3_600_000;
     const maxAttempts = Math.max(1, Number(cfg?.maxAttempts) || 2);
     const minAgeMs = Math.max(0, Number(cfg?.minAgeMinutes) || 1) * 60_000;
+    // 两次补答之间要留间隔：2026-11-27 22:46 与 22:47 在同一分钟里把 2 次额度用光，
+    // 之后这条消息就再没人管了。失败可能是瞬时的（页面正在重渲染），留出间隔才等得到下一次。
+    const minGapMs = Math.max(0, Number(cfg?.minAttemptGapMinutes) || 10) * 60_000;
     if (!this.running || !Array.isArray(messages) || !messages.length || !mark) return null;
     const last = messages.at(-1);
     if (!last || last.sender !== 'incoming') return null;
@@ -1222,7 +1505,11 @@ export class ChatService {
     if (typeof isReplyableMessage === 'function' && !isReplyableMessage(last)) return null;
     if (!Array.isArray(mark.seen) || !mark.seen.includes(last.id)) return null;
     const record = mark.catchUp;
-    if (record && record.id === last.id && (record.handled === true || (record.attempts || 0) >= maxAttempts)) return null;
+    if (record && record.id === last.id) {
+      if (record.handled === true || (record.attempts || 0) >= maxAttempts) return null;
+      const attemptedAt = Date.parse(record.at);
+      if (Number.isFinite(attemptedAt) && Date.now() - attemptedAt < minGapMs) return null;
+    }
     return { last, age, attempts: record && record.id === last.id ? (record.attempts || 0) + 1 : 1 };
   }
   // 真正占用一次补答机会：写 mark.catchUp 并记事件。人工正在输入时不应走到这里。
@@ -1272,6 +1559,16 @@ export class ChatService {
           } catch { this.lastFullScanAt = now; this.unreadProbeUnavailable = true; }
         }
       }
+      // 2026-11-28：一次 poll 连着读 4 个会话时，聊天窗口锁会被独占 30 秒以上（实测单次
+      // 36 秒、100 秒采样里 72% 时间锁被占），用户手动操作全在排队，表现就是"点什么都卡"。
+      // 每轮最多读 2 个并按游标轮转：全部会话仍能在几十秒内覆盖一遍，远快于 10 分钟补答周期，
+      // 但单次占用压到十几秒以内，用户操作最多等一两个会话的时间，而不是等一整轮。
+      {
+        const limited = limitReadsPerPoll({ prioritized, toRead, cursor: this.pollCursor });
+        this.pollCursor = limited.cursor;
+        if (!limited.ids.size) return;
+        toRead = limited.ids;
+      }
       for (let contact of prioritized) {
         if (!toRead.has(contact.id)) continue;
         this.incomingPriority.delete(contact.id);
@@ -1281,12 +1578,19 @@ export class ChatService {
         if(mark.status==='paused'){
           if(mark.identityReviewRequired&&Date.now()<(Date.parse(mark.autoBacklog?.nextRetryAt)||0))continue;
           if(mark.pending?.phase==='sending'||mark.pending?.recoveryEvidence?.beforeDispatch===false)continue;
-          if(mark.pending&&!mark.identityReviewRequired){archivePending(mark,mark.pending,'先前未完成的待答进入自动整理，继续接收可靠新消息。');delete mark.pending;}
+          if(mark.pending&&!mark.identityReviewRequired){
+            // 这一步原来什么都不记：回复没发出去，下一条轮询就把 pending 归档、状态改回 ready，
+            // 面板上只剩一条 reply.not_sent，用户根本不知道这条消息还欠着（2026-11-27）。
+            const archived=mark.pending;
+            archivePending(mark,archived,'先前未完成的待答进入自动整理，继续接收可靠新消息。');
+            delete mark.pending;
+            this.log('reply.pending_archived',{recipientId:contact.id,phase:archived.phase||null,text:String(archived.text||archived.generatedText||'').replace(/\s+/g,' ').slice(0,60),reason:mark.reason||null,message:'上一条回复没有发出，已转入待整理队列，稍后自动重试。'});
+          }
           mark.status='ready';mark.reason='';this.persist();
         }
         if(mark.status!=='ready')continue;
         try {
-          const snapshot = await this.browser.readConversation(contact.id, { allowed: true, signal, weak: ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind), backgroundOnly: true }); signal.throwIfAborted();
+          const snapshot = await this.readConversationWithIdentityRetry(contact, { signal }); signal.throwIfAborted();
           const verified = verifiedAuthorizedContact(contact, snapshot.contact);
           assertConversationSnapshot(verified, snapshot);
           contact = this.refreshAuthorizedContact(contact, verified);delete mark.identityReviewRequired;delete mark.accountActionRequired;
@@ -1316,7 +1620,7 @@ export class ChatService {
             const eligible = this.catchUpEligible(contact, mark, messages);
             if (eligible) {
               const manual = await this.manualComposerActive(contact, signal);
-              if (manual?.manual) this.log('chat.catch_up_skipped_manual', { recipientId: contact.id, messageId: eligible.last.id, phase: 'before-generate', reason: manual.reason, ...manual.detail });
+              if (manual?.manual) { if (shouldLogCatchUpSkip(mark, { messageId: eligible.last.id, reason: manual.reason, phase: 'before-generate' })) this.log('chat.catch_up_skipped_manual', { recipientId: contact.id, messageId: eligible.last.id, phase: 'before-generate', reason: manual.reason, ...manual.detail }); }
               else catchUpItem = this.catchUpCandidate(contact, mark, messages);
             }
           } catch (error) { if (signal.aborted) throw error; catchUpItem = null; }
@@ -1331,7 +1635,10 @@ export class ChatService {
             if (added) this.log('inbound_share.recorded', { recipientId: contact.id, count: added, backfill });
           } catch { this.log('inbound_share.unavailable', { recipientId: contact.id, code: 'INBOUND_SHARE_JOURNAL_UNAVAILABLE' }); }
           if (fresh.some((item) => item.sender === 'unknown')) { mark.pending = { phase: 'unclassified', incoming: fresh.map((item) => ({ id: item.id, sender: item.sender, text: item.text || '' })), at: new Date().toISOString() }; throw new Error('新消息方向未确认，联系人已暂停，消息未计入已处理水位。'); }
-          mark.seen = [...seen, ...discovered.map((item) => item.id)].slice(-2000); mark.lastCheckedAt = new Date().toISOString(); this.persist();
+          mark.seen = [...seen, ...discovered.map((item) => item.id)].slice(-2000); mark.lastCheckedAt = new Date().toISOString();
+          // 这一轮已经读到快照：上一次「在前台/未打开」之类的原因已经过期，留着会让界面一直显示被阻断。
+          if (mark.status === 'ready' && !autoPendingCount(mark)) mark.reason = '';
+          this.persist();
           if (oldHistory.length) this.log('message.old_history_skipped', { recipientId: contact.id, messageIds: oldHistory.map((item) => item.id), message: '已知旧窗口或加载的历史行只更新水位，不回复。' });
           if (!fresh.length) {await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue;}
           const supported=isReplyableMessage;
@@ -1416,10 +1723,12 @@ export class ChatService {
           const tModelStart = Date.now();
           const reply = await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(incoming), signal }); signal.throwIfAborted();
           const tModelEnd = Date.now();
+          // 认不出具体专名时模型会要求临时查一次；把查了什么、有没有查到留成可核对记录。
+          if (this.agent.lastWebLookup) this.log('reply.web_lookup', { recipientId: contact.id, ...this.agent.lastWebLookup });
           if(this.groupVideos&&contact.isGroup===true)for(const item of mediaMessages){const observed=mediaObservations.find(value=>value.messageId===item.id);if(observed)try{this.groupVideos.adoptReplyObservation(contact,item,observed,reply.text);}catch{this.log('group_video.note_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'});}}
           mark.pending.generatedText = reply.text; if(reply.stickerId)mark.pending.stickerId=reply.stickerId; if(reply.emojiName)mark.pending.generatedEmoji=reply.emojiName; this.persist();
           // 生成期间若用户已经回复，或对方又发消息，跳过本次发送。
-          const latestSnapshot = await this.browser.readConversation(contact.id, { allowed: true, signal, weak: ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind), backgroundOnly: true }); signal.throwIfAborted();
+          const latestSnapshot = await this.readConversationWithIdentityRetry(contact, { signal }); signal.throwIfAborted();
           assertConversationSnapshot(contact, latestSnapshot);
           const latest = messagesOf(latestSnapshot);this.rememberReplyQualifications(contact, latest);
           const tRereadEnd = Date.now();
@@ -1455,7 +1764,7 @@ export class ChatService {
             if (manual?.manual) {
               if (mark.catchUp && mark.catchUp.id === catchUpItem.id) { mark.catchUp.attempts = Math.max(0, (Number(mark.catchUp.attempts) || 1) - 1); mark.catchUp.at = new Date().toISOString(); }
               delete mark.pending; mark.reason = ''; this.persist();
-              this.log('chat.catch_up_skipped_manual', { recipientId: contact.id, messageId: catchUpItem.id, phase: 'before-send', reason: manual.reason, ...manual.detail });
+              if (shouldLogCatchUpSkip(mark, { messageId: catchUpItem.id, reason: manual.reason, phase: 'before-send' })) this.log('chat.catch_up_skipped_manual', { recipientId: contact.id, messageId: catchUpItem.id, phase: 'before-send', reason: manual.reason, ...manual.detail });
               continue;
             }
           }
@@ -1487,6 +1796,22 @@ export class ChatService {
             await this.captureMemory(contact, replyContext, signal);
           }
         } catch (error) {
+          markBrowserGone(error);
+          if (error.code === 'BROWSER_GONE') {
+            // 浏览器被关掉（退出 DSH、手动关 Edge）之后，手里那些 page/locator 全废。
+            // 这不是联系人的问题，别把会话标成 paused；等下次自动重试重新连上即可。
+            // 反过来也一样：本来就暂停/待核对的，别因为"浏览器没开"被改成 ready。
+            // 那样 status 是恢复、identityReviewRequired 还留着，误停看着像自愈了。
+            const sending = mark.status === 'inflight';
+            const keep = mark.identityReviewRequired === true || mark.accountActionRequired === true;
+            if (!keep) {
+              mark.status = sending ? 'delivery-uncertain' : 'ready';
+              mark.reason = sending ? '专用浏览器已关闭，发送状态未确认，需要人工核对。' : '专用浏览器已关闭；重新打开抖音后继续检查。';
+            }
+            this.persist();
+            this.log('message.browser_closed', { recipientId: contact.id, message: sending ? '专用浏览器已关闭，发送状态未确认，本轮跳过。' : '专用浏览器已关闭，本轮跳过；重新打开后继续检查。' });
+            continue;
+          }
           if (error.code === 'CHAT_SNAPSHOT_CHANGED' && !mark.pending && mark.status !== 'inflight') {
             mark.status = 'ready'; mark.reason = '消息列表正在更新，等待下一次可靠快照。'; this.persist();
             this.log('message.snapshot_changed', { recipientId: contact.id, message: mark.reason });
@@ -1503,7 +1828,11 @@ export class ChatService {
             continue;
           }
           if (error.code === 'BROWSER_NOT_RUNNING') {
-            mark.status = 'ready'; mark.reason = '专用浏览器未运行；打开抖音后继续检查。'; this.persist();
+            // 同上：浏览器没开不等于这套会话的问题；暂停/待核对的保持原状态等核对。
+            if (!(mark.identityReviewRequired === true || mark.accountActionRequired === true)) {
+              mark.status = 'ready'; mark.reason = '专用浏览器未运行；打开抖音后继续检查。';
+            }
+            this.persist();
             this.log('message.browser_closed', { recipientId: contact.id, message: '专用浏览器未运行，未自动打开。' });
             continue;
           }
@@ -1516,8 +1845,27 @@ export class ChatService {
       try { await this.refreshTrends(signal); } catch (error) { this.log('trends.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
       try { await this.runStyleLearning(signal); } catch (error) { this.log('style.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
       try { await this.runProactiveChat(signal); } catch (error) { this.log('proactive.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
+      // 22 点后对当天的问候覆盖做一次结算；放在问候之后，看到的是本轮的真实结果。
+      try { this.runGreetAuditIfDue(); } catch (error) { this.log('proactive.audit_failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
       try { await this.runMemoryBackfill(signal); } catch (error) { this.log('memory.backfill_failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
     } finally { this.busy = false; if (!this.running) this.release(); else { if (this.pollRequested) this.requestPoll();this.startGroupVideos(); } }
   }
-  async close() { this.stopPolling(); if (this.runId) this.stop(); while (this.busy || this.starting || this.groupVideos?.running) await new Promise((resolve) => setTimeout(resolve, 20));await this.groupVideoDrain?.catch(()=>{}); await Promise.allSettled([this.notificationsTask, this.notificationCleanup]); await this.browser.close?.(); if(this.inspectorPromise) await this.inspectorPromise.then(inspector=>inspector.close()).catch(()=>{}); }
+  // 关闭顺序：先停轮询、abort 当前轮，再等它退场，最后依次收 drain、通知、浏览器、观察器。
+  // 每一步都走预算：浏览器掉线时页面操作要等传输层超时（几十秒），宿主 5 秒就判未响应并强杀，
+  // 正在写的状态文件因此停在半截。预算到点只放弃等待，不抛错，后面的清理照做。
+  async close({ budget, keepBrowser = false } = {}) {
+    const shutdown = budget ?? createShutdownBudget();
+    this.stopPolling();
+    if (this.runId) this.stop({ keepBrowser });
+    await shutdown.step('chat.wait-idle', async () => {
+      // 本地也设死线：race 先返回时，别让这个 20ms 自旋在后台一直空转。
+      const idleDeadline = Date.now() + 1100;
+      while ((this.busy || this.starting || this.groupVideos?.running) && Date.now() < idleDeadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    }, 1200);
+    await shutdown.step('chat.group-video-drain', () => this.groupVideoDrain?.catch(() => {}), 400);
+    await shutdown.step('chat.notifications', () => Promise.allSettled([this.notificationsTask, this.notificationCleanup]), 300);
+    await shutdown.step('chat.browser', () => this.browser.close?.({ budget: shutdown, keepBrowser }), 1200);
+    if (this.inspectorPromise) await shutdown.step('chat.inspector', () => this.inspectorPromise.then((inspector) => inspector.close()).catch(() => {}), 300);
+    return shutdown.report();
+  }
 }

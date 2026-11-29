@@ -1,11 +1,11 @@
-import { mkdirSync, readFileSync, writeFileSync, openSync, closeSync, unlinkSync, statSync, renameSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, openSync, closeSync, unlinkSync, statSync, renameSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryStore } from './memory.mjs?v=2';
-import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=18';
+import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=19';
 import { VideoLimits } from './video-limits.mjs';
 import { resolveRuntimePaths, resolveNodeExecutable } from './runtime-paths.mjs?v=10';
 import { PersonaMemory } from './persona-memory.mjs?v=10';
@@ -15,6 +15,8 @@ import { browserPageLabel, browserPageLock, findSharedPage, adoptSharedPreparePa
 import { StoryboardFrameStore } from './video-storyboard.mjs';
 import { playbackProgress as sharedProgress } from './evidence/video-progress.mjs';
 import { dedicatedHostReadiness } from './service/host-readiness.mjs';
+import { createShutdownBudget } from './service/shutdown-budget.mjs';
+import { closeBrowserOnAbort } from './service/browser-session.mjs';
 // 迭代 13 起实现搬进 service/host-readiness.mjs，这里保留同名导出，外部调用方零改动。
 export { dedicatedHostReadiness };
 
@@ -216,6 +218,9 @@ async function version() {
 }
 async function endpoint(signal) {
   const release = await lock('launch', signal);
+  const logFile = path.join(CONTROL, 'browser-host.log');
+  // 启动阶段的诊断直接写进宿主日志：下一次出现“打不开”时有据可查，不用再猜。
+  const diagnose = message => { try { appendFileSync(logFile, `[${new Date().toISOString()}] ${message}\n`); } catch { /* 诊断写不进去不影响启动。 */ } };
   try {
     const stateFile = path.join(CONTROL, 'browser.json');
     let state;
@@ -225,27 +230,44 @@ async function endpoint(signal) {
       if (!owned || !state.ready) throw new Error('9227 端口不属于本工具的专用浏览器，请先释放端口。');
       return `http://127.0.0.1:${PORT}`;
     }
-    let hostPid = state?.pid;
+    let hostPid = state?.pid, spawned = false;
     if (!owned) {
-      const output = openSync(path.join(CONTROL, 'browser-host.log'), 'a');
+      const output = openSync(logFile, 'a');
       try {
         const child = spawn(resolveNodeExecutable(), [path.join(ROOT, 'browser-host.mjs'), PROFILE, CONTROL, String(PORT)], {
           detached: true, windowsHide: true, stdio: ['ignore', output, output],
         });
-        hostPid = child.pid;
+        hostPid = child.pid; spawned = true;
         child.unref();
       } finally { closeSync(output); }
+      diagnose(`启动专用宿主 pid=${hostPid} port=${PORT}`);
     }
     const deadline = Date.now() + 25_000;
+    let unresponsiveSince = null;
     while (Date.now() < deadline) {
       aborted(signal);
       await wait(250, signal);
       try { state = JSON.parse(readFileSync(stateFile, 'utf8')); } catch { state = null; }
       const readiness = dedicatedHostReadiness(state, { pid: hostPid, profile: PROFILE, port: PORT });
-      if (readiness === 'failed') throw new Error('专用浏览器启动失败；请正常关闭仍使用 cli-profile 的旧专用窗口后重试。');
-      if (readiness === 'foreign') throw new Error('专用浏览器宿主归属无法核对，未连接该端口。');
-      if (readiness === 'ready' && await version()) return `http://127.0.0.1:${PORT}`;
+      if (readiness === 'failed') { diagnose(`宿主 pid=${hostPid} 在就绪前退出`); throw new Error('专用浏览器启动失败；请正常关闭仍使用 cli-profile 的旧专用窗口后重试。'); }
+      if (readiness === 'foreign') { diagnose(`宿主记录归属不符 pid=${hostPid}`); throw new Error('专用浏览器宿主归属无法核对，未连接该端口。'); }
+      // 宿主自己上报了启动失败：立刻把真实原因返回，不要陪它等满 25 秒。
+      if (state?.pid === hostPid && state.launchFailure?.message) {
+        diagnose(`宿主 pid=${hostPid} 启动失败 ${state.launchFailure.code || 'UNKNOWN'}`);
+        throw new Error(`专用浏览器启动失败：${state.launchFailure.message}`);
+      }
+      if (readiness === 'ready') {
+        if (await version()) return `http://127.0.0.1:${PORT}`;
+        // 记录说“就绪”、进程也活着，但调试端口不应答：多半是上一个宿主/窗口已经坏掉。
+        // 这不是本次新起的进程，重试也不会自己好，6 秒后直接给出可操作的结论。
+        unresponsiveSince ??= Date.now();
+        if (!spawned && Date.now() - unresponsiveSince >= 6_000) {
+          diagnose(`宿主 pid=${hostPid} 记录为就绪但 ${PORT} 端口无响应`);
+          throw Object.assign(new Error('专用浏览器宿主仍在运行，但调试端口没有响应；请关闭专用抖音窗口后重试（或重启 DSH）。'), { code: 'BROWSER_HOST_UNRESPONSIVE' });
+        }
+      }
     }
+    diagnose(`启动超时 pid=${hostPid} state=${state ? `${state.pid}/${state.ready}` : 'none'} spawned=${spawned}`);
     throw new Error('专用浏览器启动超时，请查看本机 browser-host.log。');
   } finally { release(); }
 }
@@ -424,14 +446,14 @@ export class BrowserController {
     if (!['api','dsh','verification','api-chat','dsh-chat'].includes(source)) throw new TypeError('不支持这个浏览器入口。');
     if(!path.isAbsolute(controlDirectory))throw new TypeError('浏览器控制目录须为绝对路径。');
     this.controlDirectory=controlDirectory;
-    this.source = source; this.memory = memory; this.personaMemory = personaMemory; this.browser = null; this.page = null;
+    this.source = source; this.memory = memory; this.personaMemory = personaMemory; this.browser = null; this.page = null; this.detaching = false;
     this.queue = Promise.resolve();
     this.videoLimits = videoLimits;
     this.limitsEnabled = ['api','dsh'].includes(source);
   }
   limits() { return this.videoLimits ??= new VideoLimits(); }
   getMediaAdapter() { return this.mediaPromise??=import('./media/index.mjs?v=10').then(({MediaAdapter})=>new MediaAdapter()); }
-  getForwarder() { return this.forwarderPromise??=import('./video-forward.mjs?v=10').then(({VideoForwarder})=>new VideoForwarder({videoLimits:this.limits(),source:this.source==='dsh'?'dsh':'api'})); }
+  getForwarder() { return this.forwarderPromise??=import('./video-forward.mjs?v=11').then(({VideoForwarder})=>new VideoForwarder({videoLimits:this.limits(),source:this.source==='dsh'?'dsh':'api'})); }
   watchVideoLimits() {
     if (!this.limitsEnabled || this.cancelLimitsWatch) return;
     this.cancelLimitsWatch = this.limits().watch({ sources:[this.source], pause:()=>this.pauseForLimits() });
@@ -478,7 +500,7 @@ export class BrowserController {
   }
   store() { return this.memory ??= new MemoryStore(resolveRuntimePaths().memoryDbPath); }
   async observeSharedWork(input) {
-    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=10');
+    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=11');
     const release = await lock('chat-shared-video', input.signal, this.controlDirectory);
     try {
       return await observeChatSharedWork({ ...input, videoLimits: this.limits(),
@@ -495,21 +517,21 @@ export class BrowserController {
     return this.personaMemory;
   }
   getChatService() {
-    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=19'),import('./chat-service.mjs?v=19'),import('./usage-ledger.mjs')])
+    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=22'),import('./chat-service.mjs?v=29'),import('./usage-ledger.mjs')])
       .then(([{ChatBrowser},{ChatService},{UsageLedger}])=>{const stateDir=this.limits().stateDir,source=this.source==='dsh'?'dsh':'api';const service=new ChatService({stateDir,browser:new ChatBrowser({source:source==='dsh'?'dsh-chat':'api-chat'}),onPrepared:options=>this.releaseIdlePreparePage(options),observeSharedWork:input=>this.observeSharedWork(input),videoLimits:this.limits()});service.agent.personaMemory=this.getPersonaMemory();service.agent.getMemoryStore=()=>this.store();service.agent.usageLedger=new UsageLedger({stateDir});service.agent.source=source;return service;})
       .catch(error=>{this.chatPromise=null;throw error;});
     return this.chatPromise;
   }
   getSparkService() {
-    this.sparkPromise ??= Promise.all([this.getChatService(), import('./spark-service.mjs?v=18')]).then(([chat, { SparkService }]) => new SparkService({ browser: chat.browser, config: chat.config, personaMemory: this.getPersonaMemory(), stateDir: this.limits().stateDir, source: this.source === 'dsh' ? 'dsh' : 'api' })).catch(error => { this.sparkPromise = null; throw error; });
+    this.sparkPromise ??= Promise.all([this.getChatService(), import('./spark-service.mjs?v=19')]).then(([chat, { SparkService }]) => new SparkService({ browser: chat.browser, config: chat.config, personaMemory: this.getPersonaMemory(), stateDir: this.limits().stateDir, source: this.source === 'dsh' ? 'dsh' : 'api' })).catch(error => { this.sparkPromise = null; throw error; });
     return this.sparkPromise;
   }
   getCommenter() {
-    this.commenterPromise ??= import('./comment-browser.mjs?v=19').then(({ CommentBrowser }) => new CommentBrowser({ source: this.source === 'dsh' ? 'dsh' : 'api', videoLimits: this.limits(), stateDir: this.limits().stateDir })).catch(error => { this.commenterPromise = null; throw error; });
+    this.commenterPromise ??= import('./comment-browser.mjs?v=21').then(({ CommentBrowser }) => new CommentBrowser({ source: this.source === 'dsh' ? 'dsh' : 'api', videoLimits: this.limits(), stateDir: this.limits().stateDir })).catch(error => { this.commenterPromise = null; throw error; });
     return this.commenterPromise;
   }
   getComments() {
-    this.commentsPromise ??= import('./autonomous-comments.mjs?v=10').then(({ AutonomousComments }) => new AutonomousComments({ controller: this, personaMemory: this.getPersonaMemory(), videoLimits: this.limits(), stateDir: this.limits().stateDir, source: this.source === 'dsh' ? 'dsh' : 'api' })).catch(error => { this.commentsPromise = null; throw error; });
+    this.commentsPromise ??= import('./autonomous-comments.mjs?v=11').then(({ AutonomousComments }) => new AutonomousComments({ controller: this, personaMemory: this.getPersonaMemory(), videoLimits: this.limits(), stateDir: this.limits().stateDir, source: this.source === 'dsh' ? 'dsh' : 'api' })).catch(error => { this.commentsPromise = null; throw error; });
     return this.commentsPromise;
   }
   getReport() {
@@ -531,7 +553,7 @@ export class BrowserController {
     try { owner = JSON.parse(readFileSync(path.join(this.controlDirectory, 'browser.json'), 'utf8')); } catch { return null; }
     if (owner.profile !== PROFILE || owner.port !== PORT || !owner.ready || !alive(owner.pid) || !await version()) return null;
     // 保存静默设置只重新连接已经存在的专用浏览器，不启动窗口或新建标签。
-    this.browser = await connectDedicatedBrowser(`http://127.0.0.1:${PORT}`, { signal });
+    this.browser = await connectDedicatedBrowser(`http://127.0.0.1:${PORT}`, { signal, keepBrowser: this.detaching });
     this.page = null;
     return this.browser;
   }
@@ -557,7 +579,7 @@ export class BrowserController {
       try {
         this.browserLauncher ??= new BrowserLauncher({
           preferExistingWatchPage:true, preferredSource:this.source,
-          getBrowser: async currentSignal => { if (!this.browser?.isConnected()) { this.browser = await connectDedicatedBrowser(await endpoint(currentSignal), { signal: currentSignal }); this.page = null; } return this.browser; },
+          getBrowser: async currentSignal => { if (!this.browser?.isConnected()) { this.browser = await connectDedicatedBrowser(await endpoint(currentSignal), { signal: currentSignal, keepBrowser: this.detaching }); this.page = null; } return this.browser; },
           getWatchState: () => { const worker = optionalRecord(path.join(this.limits().stateDir, 'watch-loop.lock')); if (!worker) return null; if (!Number.isSafeInteger(worker.pid) || worker.pid < 1 || !['api', 'dsh'].includes(worker.source) || typeof worker.runId !== 'string') throw new Error('自主观看锁无法核对，未打开或改动入口页。'); return alive(worker.pid) ? worker : null; },
         });
         return await this.browserLauncher.open({ signal });
@@ -584,7 +606,7 @@ export class BrowserController {
     if(!this.browser?.isConnected()){
       if (!launch) {
         if (!await this.connectExistingBrowser({ signal })) throw Object.assign(new Error('专用浏览器未运行，未自动打开。'), { code: 'BROWSER_NOT_RUNNING' });
-      } else { this.browser=await connectDedicatedBrowser(await endpoint(signal),{signal});this.page=null; }
+      } else { this.browser=await connectDedicatedBrowser(await endpoint(signal),{signal,keepBrowser:this.detaching});this.page=null; }
     }
     const releaseClaim=await lock('tab-claim',signal,this.controlDirectory);
     try {
@@ -665,7 +687,7 @@ export class BrowserController {
   withPage(callback,{signal,launch=true,create=true,authorizePrepare}={}) {
     const operation=this.queue.catch(()=>{}).then(async()=>{
       const release=await lock(browserPageLock(this.source),signal,this.controlDirectory);
-      const onAbort=()=>{this.browser?.close().catch(()=>{});};
+      const onAbort=()=>{closeBrowserOnAbort(()=>this.browser,signal,this.detaching);};
       signal?.addEventListener('abort',onAbort,{once:true});
       try {
         aborted(signal);
@@ -740,7 +762,7 @@ export class BrowserController {
       if (name==='douyin_recall') return this.store().recall({query:args.query??'',limit:args.limit??10});
       if (name==='douyin_persona_status') return this.getPersonaMemory().snapshot();
       if (name==='douyin_watch_status') {
-        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=10');
+        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=11');
         this.watchStatusReader??=new AutonomousWatch({controller:this,config:{},videoLimits:this.limits(),personaMemory:this.getPersonaMemory(),source:this.source==='dsh'?'dsh':'api',stateDir:this.limits().stateDir});
         return this.watchStatusReader.state();
       }
@@ -756,7 +778,7 @@ export class BrowserController {
       const release = await lock(browserPageLock(this.source),signal,this.controlDirectory);
       let onAbort;
       try {
-        onAbort = () => { this.browser?.close().catch(()=>{}); };
+        onAbort = () => { closeBrowserOnAbort(()=>this.browser,signal,this.detaching); };
         signal?.addEventListener('abort',onAbort,{once:true});
         await this.connect(signal);
         aborted(signal);
@@ -1187,21 +1209,43 @@ export class BrowserController {
       return {ok:true,audioAvailable:result.ok===true,state:captured.state,audio:{...result,videoId:captured.videoId,beforeTime:captured.beforeTime,afterTime:captured.afterTime,seconds},note:'只采集当前视频这一小段实际音轨；转写不能代替音乐或环境声理解。'};
     }finally{try{unlinkSync(target);}catch{}}
   }
-  async close() {
+  // 只放掉本地引用，不调 browser.close()：connectOverCDP 的 close 会把 Edge 进程一起关掉，
+  // 而 _connection.close() 会让同进程后续连接永久失败。专用浏览器留给下次启动复用。
+  detachBrowser() {
+    const kept = Boolean(this.browser?.isConnected?.());
+    this.browser = null;
+    this.page = null;
+    return { kept };
+  }
+  // 关闭顺序：先停预算监听与观看状态，再等队列，最后关浏览器和各子服务。
+  // 每一步都走关闭预算：CDP 掉线时 browser.close / evaluate 要等传输层超时（几十秒），
+  // 宿主 5 秒就判未响应并强杀，正在写的状态文件停在半截。超时只放弃等待，不算失败；
+  // 只有动作自己抛错才进 errors（见 service/shutdown-budget.mjs）。
+  // keepBrowser：退出/卸载时把专用 Edge 留给下次启动复用，只放掉本地引用（见 service/browser-session.mjs）。
+  async close({ budget, keepBrowser = false } = {}) {
+    const shutdown = budget ?? createShutdownBudget();
+    if (keepBrowser) this.detaching = true;
     const errors=[];
     this.storyboardFrames?.clear();
     try {this.cancelLimitsWatch?.();}catch(error){errors.push(error);}this.cancelLimitsWatch=null;
-    if(this.limitsEnabled)try{
-      const limits=this.limits(),owner=typeof limits.stateDir==='string'?optionalRecord(path.join(limits.stateDir,'watch-loop.lock')):null;
-      const otherWatching=owner&&['api','dsh'].includes(owner.source)&&owner.source!==this.source&&Number.isSafeInteger(owner.pid)&&owner.pid>0&&alive(owner.pid)&&limits.state().allowed;
-      if(!otherWatching)await this.pauseForLimits();
-    }catch(error){errors.push(error);}
-    await this.queue.catch(()=>{});
-    try{await this.browser?.close();}catch(error){errors.push(error);}
-    for(const [pending,method] of [[this.sparkPromise,'close'],[this.commentsPromise,'close'],[this.commenterPromise,'close'],[this.chatPromise,'close'],[this.forwarderPromise,'close']]) {
-      if(pending)try{await pending.then(service=>service[method]?.());}catch(error){errors.push(error);}
+    if(this.limitsEnabled){
+      const paused = await shutdown.step('core.pause-limits', async()=>{
+        const limits=this.limits(),owner=typeof limits.stateDir==='string'?optionalRecord(path.join(limits.stateDir,'watch-loop.lock')):null;
+        const otherWatching=owner&&['api','dsh'].includes(owner.source)&&owner.source!==this.source&&Number.isSafeInteger(owner.pid)&&owner.pid>0&&alive(owner.pid)&&limits.state().allowed;
+        if(!otherWatching)await this.pauseForLimits();
+      }, 900);
+      if(paused.outcome==='failed')errors.push(paused.error);
+    }
+    const queued = await shutdown.step('core.queue', ()=>this.queue.catch(()=>{}), 600);
+    if(queued.outcome==='failed')errors.push(queued.error);
+    const browser = await shutdown.step('core.browser', () => (keepBrowser ? this.detachBrowser() : this.browser?.close()), 1200);
+    if(browser.outcome==='failed')errors.push(browser.error);
+    for(const [label,pending,method] of [['spark',this.sparkPromise,'close'],['comments',this.commentsPromise,'close'],['commenter',this.commenterPromise,'close'],['chat',this.chatPromise,'close'],['forwarder',this.forwarderPromise,'close']]) {
+      if(!pending)continue;
+      const closed = await shutdown.step(`core.${label}`, ()=>pending.then(service=>service?.[method]?.({ budget: shutdown, keepBrowser })), 600);
+      if(closed.outcome==='failed')errors.push(closed.error);
     }
     try{this.memory?.close();}catch(error){errors.push(error);}finally{this.browser=null;this.page=null;this.memory=null;}
-    if(errors.length)throw new AggregateError(errors,'专用浏览器暂停或退出清理未全部成功。');
+    if(errors.length)throw Object.assign(new AggregateError(errors,'专用浏览器暂停或退出清理未全部成功。'),{ shutdown: shutdown.report() });
   }
 }

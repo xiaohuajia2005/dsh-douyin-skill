@@ -122,10 +122,23 @@ export function chatEmojiCatalog() {
   ];
 }
 
+// 2026-11-29：模型会把内部消息结构当正文复述出去。带附件的消息在提示词里是以
+// JSON 形式摆给它的（{"messageId":"msg:…","text":"","media":{"type":"emoji"}}），
+// 弱模型偶发把它当成"对方说的话"抄进回复，于是对方收到一串内部字段。
+// 这里是确定性的兜底：一旦正文里出现这类结构，就从出现处截断——前半句是它真正要说的，
+// 后面那串是内部资料，本来就不该发出去。截断后为空则按空回复处理（宁可重试也不发垃圾）。
+const INTERNAL_PAYLOAD = /\s*(?:\{\s*"(?:messageId|text|media|understandingScope|videoSampling)"\s*:|"messageId"\s*:\s*"msg:|"media"\s*:\s*\{\s*"(?:type|label|title)"|"understandingScope"\s*:|"videoSampling"\s*:|"contentStatus"\s*:)/u;
+
+export function stripInternalPayload(value) {
+  const text = String(value ?? '');
+  const hit = text.search(INTERNAL_PAYLOAD);
+  return hit < 0 ? text : text.slice(0, hit).trim();
+}
+
 export function parseChatOutput(text, { catalog = [], emojiCatalog = NATIVE_EMOJI_CATALOG, incomingText = '' } = {}) {
   const pattern = /\[\[DY_STICKER:(sticker:[a-f0-9]{64})\]\]/g, choices = [...String(text).matchAll(pattern)].map(item => item[1]);
   const emojiPattern = /\[\[DY_EMOJI:([^\]\r\n]{1,20})\]\]/g, emojiChoices = [...String(text).matchAll(emojiPattern)].map(item => item[1]);
-  const body = String(text).replace(/\[\[DY_STICKER:[^\]\r\n]*\]\]/g, '').replace(/\[\[DY_EMOJI:[^\]\r\n]*\]\]/g, '').trim();
+  const body = stripInternalPayload(String(text).replace(/\[\[DY_STICKER:[^\]\r\n]*\]\]/g, '').replace(/\[\[DY_EMOJI:[^\]\r\n]*\]\]/g, '').replace(/\[\[DY_SEARCH:[^\]\r\n]*\]\]/g, '').trim());
   const refuses = /(?:不要|别|不用|不许).{0,6}(?:表情|发图|图片)/u.test(incomingText);
   const id = !refuses && choices.length === 1 && catalog.some(item => item.id === choices[0]) ? choices[0] : undefined;
   const allowedEmoji = Array.isArray(emojiCatalog) ? emojiCatalog : [];

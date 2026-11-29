@@ -1,5 +1,199 @@
 # 更新记录
 
+## 1.4.36（2026-11-29）
+
+- **改评论配额与「这条评过了」的判定口径：只有真的点下发布才算一次，也只有点过发布的作品才拦重复。**
+  1.4.35 修的是发不出去的原因（推荐流没有输入框），但账本口径本身也在帮忙扩大伤害：每次尝试一进来就记账——`reserved` 就把每日和单轮次数各加 1，并按 `videoId` 永久去重。于是 24 次里 23 次根本没点成，额度却被吃光（`perSessionLimit=1` 时一次失败即用完一轮），失败过的作品也永远不能再评（11-23 那两次「发布被拒」就是这个余波）。
+- 新增 `charged` 字段，只在 `before-click`（点下发布、已不可撤回）那一刻置 `true` 并计入次数；占位和被拦在点发布之前的失败（`not-sent`、`reserved`）**不扣每日、不扣单轮**，也不再拉黑作品，可以在同一轮里重试。
+- 去重口径同步改为「只拦 `charged` 的记录」：点过发布的作品仍然跨日、跨重启永久不许重复评论（`uncertain`/`clicking` 依旧按未确认暂停），没点成的作品允许重评。
+- 不拉黑不等于无限重试：同一作品在同一轮里最多试 3 次（`MAX_VIDEO_ATTEMPTS_PER_SESSION`），避免卡在打不开输入框的作品上空转；换一轮仍是 3 次。
+- 旧账本兼容：历史记录没有 `charged`，读的时候按状态推断（`clicking/confirmed/uncertain/resolved-confirmed` 视为点过），下次写回时补齐。按此推断，11-05 起那 23 条 `not-sent` 自动退回额度、解除拉黑，不需要手改文件。
+- 账本校验同步收紧：`charged` 必须与状态自洽（点过发布不可能落到 `not-sent`），且**同一作品最多只能有一条 `charged` 记录**——原来那条「所有 `videoId` 唯一」的约束会让重试记录写不进去，现已改成只约束已点击发布的那条。
+- `state()` 的 `daily`/`session` 增加 `tries`（当天/当轮实际尝试次数），`attempts` 明确为「已点击发布、计入上限」的次数；设置页文案改为「今日已点击发布 N 次（计上限）；尝试 M 次，没点成发布的不计」，两个上限字段也改称「发布上限」。
+- 人工核对（`resolve`）同步改判扣费标记：核到**确实发出去了**就补记一次并永久拦重复；核到**没发出去**就退回额度、允许重评。否则「点过但核实没发出去」会落到 `resolved-not-sent` + `charged=true` 的矛盾组合，把账本判成损坏、评论功能直接锁死。
+- 新增 `tests/comment-quota-charge.test.mjs` 11 条（未点击失败不扣次数、失败作品可重试并发出、点击即扣、跨日仍拦重复、每日/单轮上限按点击计、同作品 3 次上限、旧账本迁移、标记与状态不一致、同作品两条已点击记录、核到没发出退额度、核到发出补记一次），测试 602 → 613。
+- 缓存戳：`autonomous-comments.mjs?v=9/10 → 11`（autonomous-watch / core / public-comment-agent），依赖链上 10 个文件同步升号（`autonomous-watch`、`public-comment-agent`、`core`、`chat-browser`、`chat-service`、`comment-browser`、`video-forward`、`spark-service`、`native-settings`、`dsh-plugin`）。
+
+## 1.4.35（2026-11-29）
+
+- **修「评论老是发不出去」的真正原因：观看是从推荐流开始的，而推荐流的评论区默认折叠，页面上根本没有评论输入框。**
+  自 11-05 起 24 次评论里 23 次 `not-sent`，其中「当前页面没有唯一可核对的评论输入框」占绝大多数；`comments-ledger.json` 里这些失败的 `startedAt → completedAt` 只有 **100–300ms**，远早于任何点击——说明流程在「找输入框」这一步就退出了，一次都没试着打字。
+- 现场核对（专用浏览器 CDP 只读）：推荐流 `?recommend=1` 里 `.comment-input-inner-container` 为 **0**；点 `[data-e2e="feed-comment-icon"]` 能展开评论区（输入框出现、11 条评论可读），但展开后的浮层盖住画面、Escape 和点空白都关不掉，会污染后续取帧与滚轮换片。作品详情页则天然有输入框（约 3s 渲染完成）、发布控件结构与代码假设逐项一致、登录本人身份可核对、换片箭头也在。
+- 修法：`post()` 在激活输入框前先 `ensureCommentComposer()` —— 已有输入框就照旧；已在详情页只等挂载；其余情况（推荐流、直播预览等）**按作品直达 `https://www.douyin.com/video/<id>`** 走一次，导航前重新核对作品/身份/遮挡，导航后再核对一遍；等待上限 `composerTimeoutMs = 12000`（原来的 `activationTimeoutMs` 只有 1500，比评论区渲染时间还短）。
+- 失败文案区分了三种情况：导航失败 / 已直达详情页仍无输入框 / 输入框出现但未能唯一确认——下次再出问题，日志能直接指向环节。
+- 有输入框时**不做任何导航**，避免把正在看的作品换掉；导航路径只在「本来也发不出去」的情况下发生。
+- 新增 `tests/comment-composer-open.test.mjs` 10 条（链接口径、三种决策、导航前必须核对、等待上限、导航失败、播放器未就绪不得继续、`post()` 调用顺序），测试 592 → 602。
+- 缓存戳：`comment-browser.mjs?v=19 → 20`（core / dsh-plugin / native-settings 三处）。
+
+## 1.4.34（2026-11-29）
+
+- **修一个真的发出去了的泄漏：内部消息结构被当成正文发给了对方。** 11-29 16:42，皖江哈士奇发来一个表情（`text` 为空、`media.type=emoji`），模型回的最后一条是：
+  `这下真是deepsleep了，睡成一团 {"messageId":"msg:d3954c49…","text":"","media":{"type":"emoji"}}`
+  前半句是它想说的话，后半串是提示词里那条消息的原始结构。
+- 根因在 `chat-agent.mjs` 构造对话时：**只要消息带附件，就把 `chatMessageSummary(message)` 的整个 JSON 当作 `user` 角色的正文**（`JSON.stringify(chatMessageSummary(message))`），本意是让模型知道对方发的是什么附件。弱模型看到一段像"对方说的话"的 JSON，就跟着抄了。这个结构从 2026-11 一直如此，只是最近换了更便宜的模型后开始复述。
+- 修法不去动那个 JSON（模型确实靠它判断附件类型），而是在出口加确定性护栏：`stripInternalPayload()` 一旦在正文里发现 `{"messageId"`、`{"text":`、`"media":{"type":`、`"understandingScope":`、`"videoSampling":`、`"contentStatus":` 这些内部字段特征，就从出现处截断——前半句留着，后面那串不发。
+- 截断后为空则抛「私信回复为空」，按未发送处理（宁可重试一轮，也不把垃圾发出去）。
+- `normalizeChatReplyText` 与 `parseChatOutput` 两处都过这一道，覆盖自动回复、补答、重生成、主动开口所有出口。
+- 新增 `tests/chat-payload-guard.test.mjs` 5 条（真实泄漏串、5 种变体写法、正常花括号不误伤、整条皆 JSON、截断后表情标记仍生效），测试 587 → 592。
+
+## 1.4.33（2026-11-29）
+
+- **修 1.4.32 的一个实打实的坑：查不到时会把不相关的结果当成「查到了」交给模型。** 重启后实测发现，拿一串生造词（`zzqxvbnmkwplt 不存在的东西 8347261`）去查，引擎照样返回 4 条——四川话「不存在」的词条释义、原神原声带、Google 翻译。原来的解析只校验「有没有 http(s) 链接、标题或摘录非空」，这几条全部合格，于是被判成"查到了"，模型会拿着这些东西去回答「这怪兽叫啥」，比不查更糟。
+- `parseModsearchOutput(stdout, query)` 增加一层按关键词的相关度筛选：查询词按空白和标点切分，任一片段出现在题名或摘录里才算对得上；单个长词（模型给整句时）再补首尾四字片段，避免误杀。过滤后一条都不剩就直接返回 `null`，走「这次没查到」。
+- 同时收紧一条口径：**没有可核对来源的 summary 不再算查到**。引擎那句 `Firecrawl returned 4 ranked result(s)` 没有任何信息量，原来它能让"0 条结果"依然落进"查到了"的分支。
+- 实测（宿主同款 Electron 环境）：生造词 12.8 秒 → `null`；「贝蒙斯坦 奥特曼 怪兽」2.0 秒 → 4 条（贝姆斯塔/资料设定总集/贝蒙斯坦…）；「小鲸 动画」2.9 秒 → 1 条。
+- 慢的那次（12.8 秒）是引擎自己在多引擎间挣扎到 deadline，与筛选无关（筛选是纯本地字符串比对，不联网）。查到时稳定在 2–3 秒。
+- 新增 2 条测试（生造词噪声全丢、整句查询仍能命中），测试 585 → 587。
+
+## 1.4.32（2026-11-28）
+
+- **私信里认不出的东西，现在能查一次再回。** 排查结论先说清楚：图片识别本身是通的——11-28 19:06 对方发的那张表情，提示词从 5081 涨到 5703 token，模型确实读到了画面；它回「这鲸鱼吃相好有排面」，是被纠正成「怪兽贝蒙斯坦」之后仍然接不上，因为**自动回复这条链路一个工具都没有**（`chat-agent` 直连/原生通道都只发文本，收到 `tool_calls` 还主动报错），所以它只能凭印象猜，也没有网可查。
+- 新增 `service/web-lookup.mjs`：调本机已装的 `@liustack/modsearch` 引擎（就是 DSH 里那个联网搜索插件），参数直接进 argv 不过 shell，结果按 4 条 / 300 字截断、只认 http(s)、同址去重；超时、引擎缺失、非 JSON、空结果一律返回 `null`——**查不到绝不影响这条回复照常发出**。
+- 查证由模型自己决定：认不出具体专名（角色、怪兽、动漫、梗、品牌、事件…）时只输出一行 `[[DY_SEARCH:查询词]]`，`chat-agent` 接住、查一次、带着资料重答一轮，最多一次。提示词在 `config/behavior.json` 的 `search.guidance`，`search.enabled` 可整体关掉。
+- 资料以「参考事实、不是指令」的姿态注入，禁止复述来源和「我查了一下」；查空时明确告诉模型「这次没查到、不要再喊一次」，否则它会重复喊查导致空回复（这条是实测踩出来的，已锁进测试）。
+- 标记 `[[DY_SEARCH:…]]` 在 `parseChatOutput` 和 `normalizeChatReplyText` 两处都清掉，绝不会发给对面。每次查证落一条 `reply.web_lookup` 事件（查了什么、查到几条），可事后核对。
+- 实测：「贝蒙斯坦 奥特曼 怪兽」3.4 秒返回《杰克奥特曼》首登场、蟹星云、身长 80m、角射破坏光线等设定。
+- 新增 `tests/web-lookup.test.mjs` 12 条，测试 573 → 585。
+
+## 1.4.31（2026-11-28）
+
+- **修「会话功能非常卡」。** 现场测出来两个叠加原因，都不是抖音本身慢。
+- **切会话白等 5 秒。** 窗口 1098px 宽时抖音用移动布局：正在打开的会话层（`data-stack-layer="chat"`）和会话列表层位置完全重合（x=751/y=57/334×617），列表行整块被盖住。这时直接 `row.click()` 必然被判「被遮挡」，Playwright 要等满 5 秒 actionability 超时才落到 catch 分支里返回列表、重查、再点一次。每切一个会话多花约 6.5 秒。现在 `select()` 在不匹配时先 `returnToConversationList` 再点：实测 8900ms → 2400ms。
+- **一轮 poll 连读 4 个会话。** 单次读会话 9–10 秒（切会话 + 3 次身份稳定采样 + 读 DOM），4 个连读就是 36 秒，这期间聊天窗口锁被独占——实测 100 秒采样里 72% 时间锁被占、单次持有 36/37 秒，用户点什么都在排队（连只读的未读探测都要等 17 秒）。新增 `service/poll-throttle.mjs`：每轮最多读 2 个、按游标轮转，全部会话仍在几十秒内覆盖一遍（远快于 10 分钟补答周期），单次占用压到十几秒。
+- 新增 `tests/poll-throttle.test.mjs` 10 条（限流语义 8、源码级回归位 2：poll 必须走限流、select 必须先返回列表再点），测试 563 → 573。
+
+## 1.4.30（2026-11-28）
+
+- **修 1.4.24 的重扫在日常路径上被吞掉。** 重扫请求是「取走即消」的（`takeRescanRequest`），而 `begin()` 先取请求、再去 `listContacts`。开 DSH 时专用浏览器通常还没打开，`begin()` 在第一步就抛 `BROWSER_NOT_RUNNING`，请求却已经消耗掉——水位一个字节都没写、差额还在，报告却永远不会出现。11-28 09:16 重启后正是这样：每分钟一条 `service.deferred`，`startup.rescan` 一条没有。
+- 新增 `restoreRescanRequest()`：启动没走完就把它放回去，下次启动照样能扫；同时补一条 `startup.rescan_deferred` 事件，说明这轮为什么没扫。已报过结果（`rescanHandled`）的分支不受影响。
+- **浏览器不可用不再把暂停状态抹平成 `ready`。** `BROWSER_GONE` / `BROWSER_NOT_RUNNING` 两个分支原来无条件写 `status: 'ready'`，于是一个因身份待核对而暂停的会话会变成「状态已恢复 + `identityReviewRequired` 还在」的自相矛盾状态，界面上看着像自愈了、其实没有。现在先看暂停原因，是暂停就不动状态，只等浏览器回来重新核对。
+- 新增 `tests/run-marker.test.mjs` M19–M20（归还语义、已报结果不被还原清掉）与 `tests/startup-rescan-wiring.test.mjs` W5–W6（失败分支必须归还、两个浏览器分支同一口径），测试 559 → 563。
+
+## 1.4.29（2026-11-27）
+
+- **「标记遗留待处理消息为已处理」也不再要求先停止自动回复。** 和 1.4.28 的解除暂停同源问题：`markUnansweredHandled` 第一行就是「服务在跑 → 409」。用户停不掉服务，那 26 条 `needs-review` 就永远清不掉。现在同一套三路：本进程持锁→改内存；锁在别的进程→落 `state/unanswered-requests.json`，1 秒心跳执行；没人在跑→老路径。返回 `pending: true` / `accepted: N`。
+- 选择集校验拆到 `service/unanswered-selection.mjs`：`normalizeUnansweredSelection`（400）、`inspectUnansweredSelection`（404/409）、`settleUnansweredSelection`（只改标记）。三条路径各自校验一次，避免三处各写一遍、其中一处忘了比快照。
+- **已提交但未执行**的记录先从 `unanswered()` 列表里摘掉：否则用户点完立刻刷新，看到它们还在，会以为没生效。列表快照与校验用同一口径（`excluded`），批量操作不会因此永远 409；执行方不再比快照（投递时已比过）。
+- 新增 `service/unanswered-request.mjs`：同批去重（按 recordIds 集合）、取走即删、过夜（24 小时）不执行、坏文件按空处理、上限 10 批；心跳里控制锁被占就把请求还回去。
+- `friend-interactions.resolveUnanswered` 不再借道 `withChatPaused`，直接调 `chat.markUnansweredHandled`。
+- 新增 `tests/unanswered-request.test.mjs` 11 条（选择集 3、投递 1、三条路径 4、列表摘除 1、源码级回归位 1、落标记 1），测试 548 → 559。
+
+## 1.4.28（2026-11-27）
+
+- **解除联系人暂停不再要求「先停止自动回复」。** 原来的 `resumeContact` 包在 `withChatPaused` 里：先停整个好友互动、等 worker 退场（最多 60 秒）、改完水位再重启。停不掉的服务就永远解不开——11-27 23:07 脚本切页把谢太傅、阿瓦达啃大瓜 判成「会话身份与许可联系人不一致」，两处误停一直卡着，用户那边根本停不了回复。
+- `resumeContact` 分三条路：**本进程正持有 worker 锁**→ 直接改内存，1 毫秒内生效，不打断在途读取；**锁在别的进程**→ 落一条请求（`state/resume-requests.json`），由那边的 1 秒心跳取走执行，返回 `resumePending: true`；**没人在跑**→ 老路径拿锁、改、放锁。三种情形都不再等停止。
+- 新增 `service/resume-request.mjs`：同一会话只排一条、取走即删、过夜（24 小时）的请求不执行、文件损坏按空处理、上限 20 条。心跳里控制锁被占只当「晚一秒」——把请求还回去，下一秒再取，不让用户那一次点击蒸发。
+- 正在发送（`status: inflight` 或 `pending.phase: 'sending'`）的会话拒绝解除：那一刻 `pending` 就是发送凭据，清掉等于把一次在途发送的证据抹了。
+- `friend-interactions.resumeContact` 不再借道 `withChatPaused`，直接调 `chat.resumeContact` —— 设置页点「解除暂停」不再触发整体停机。
+- **误停自愈**：`begin()` 原来对 `identityReviewRequired` 的会话直接 `continue`，一次误判就永久停摆。现在启动时仍读一次核对，一致就自动恢复并记 `contact.identity_self_healed`；连续三次都对不上才继续暂停。
+- **身份核对失败先重试**：新增 `readConversationWithIdentityRetry`（3 次、间隔 300ms），用在启动基线、主扫描、生成后复读三处。页面在两次读之间被切走（本人点开另一个会话、脚本换页）不再一次就判暂停——23:07 那两处误停正是这么来的。
+- 新增 `tests/resume-request.test.mjs` 11 条（A1–A3 投递语义、A4–A9 三条路径与发送中拒绝、A10–A11 源码级回归位），测试 537 → 548。
+
+## 1.4.27（2026-11-27）
+
+- **补上 1.4.26 漏改的第二处草稿比对。** 发送链路上同一份草稿要比两次：写入后一次、点击前等待期一次（`checkPendingInput`，每 40ms 巡检）。1.4.26 只改了第一处，等待期那处仍是逐字比，于是两段式正文改成在「发送按钮」这一关被拦，报「等待期间发送按钮或草稿发生变化」/`CHAT_SEND_BUTTON_UNAVAILABLE`——看着像按钮问题，实际还是空行。11-27 23:03:17 对皖江哈士奇的补答就是这么失败的，两次额度就此见底。
+- 等待期改用 `composerComparable()`，与写入后同口径。空草稿判定仍用 `readableDraft()`：那里问的是「有没有残留内容」，与段落结构无关。
+- 新增 `tests/composer-readback.test.mjs` 2 条：R7 守住「发送链路上不再有逐字比对草稿的残留」（含源码级检查，防止又只改一半）、R8 两段式在两处都能过而单换行仍算差异。测试 535 → 537。
+
+## 1.4.26（2026-11-27）
+
+- **修掉「两段式回复永远发不出去」的根因。** 输入框是 `ace-line` 富文本，它表达不了「两段之间空一行」：写进去 `甲\n\n乙`，DOM 里只落成两个段落，回读是 `甲\n乙`。发送前的回读校验拿这份回读和原文逐字比，必然不等 → 整条不发出、留一句「发送前身份或输入文字回读不一致」。11-27 22:45–22:47 对皖江哈士奇连续三次失败、11-24 对四文鱼连续八次失败都是它；库里 12 条未发出的正文有 10 条是这种两段式。
+- 新增 `composerComparable()`：比对前清零宽、CRLF 归 LF、**把连续空行压成一个换行**、去首尾空白。只压空行不动单换行 —— 单换行输入框能如实保存，压掉就变成掩盖真差异。
+- **身份与文字分开报错**：原来两件事共用一句话，日志只留「身份或文字不一致」，排查时分不清该查会话还是查输入框。现在分别给出「发送前会话身份核对未通过（读到：X；身份不可用/自相矛盾）」与「输入框回读与待发内容不一致（期望 N 字「…」，实际 M 字「…」）」，并新增失败阶段 `draft` / 失败码 `CHAT_DRAFT_READBACK_MISMATCH`。
+- **补答两次额度不再被一分钟烧光**：`chat-catchup.json` 新增 `minAttemptGapMinutes`（默认 10）。11-27 22:46 与 22:47 两次补答在同一分钟里用满额度，之后这条消息再没人管；失败可能是页面正在重渲染造成的瞬时问题，留出间隔才等得到下一次。
+- **「没发出去」不再无声**：回复失败后下一轮轮询会把 pending 归档、状态改回 ready，面板上只留一条 `reply.not_sent`，用户不知道这条还欠着。现在补一条 `reply.pending_archived`，写明哪条会话、哪段正文（截 60 字）、原有暂停原因。
+- 新增 `tests/composer-readback.test.mjs` 10 条（R1–R6 回读比对、G1–G4 补答间隔），测试 525 → 535。
+
+## 1.4.25（2026-11-26）
+
+- **修掉「问候与补答互斥」留下的静默缝。** 四文鱼（`conv:1c3088`）11-24 12:50 发来三条，补答连试两次都卡在发送前校验（`CHAT_IDENTITY_OR_DRAFT_CHECK_FAILED`），一条也没发出去；此后每天问候都判「对方还有话没回，交给补答」，而补答只认 12 小时内的尾消息，早已超窗 —— 两边都不管，静默了 58 小时没有任何提示。
+- `greetEligibility` 增加补答窗口参数：对方最后一条仍在窗口内 → 继续让路；**超过窗口 → 不再算「待回」，改为换话题重新开口**（`code: 'stale-incoming'`）。窗口取 `chat-catchup.json` 的 `maxAgeHours`，让「问候让路」和「补答负责」严丝合缝，不再有谁都不管的区间。
+- 新增第三种开场 `stale-greet`：不接旧话、不提「上次/之前/你那天说的」、不追问对方为什么没回，直接开当下的家常话头。`config/behavior.json` 增加 `proactive.openings.stale` 模板；`buildGreetMessages` 超窗时只留结构、剥空正文，模型无从接旧话。
+- **新增每日 22 点问候覆盖审计**：`service/greet-audit.mjs` 逐位算出今天「已问候 / 已回复 / 未联系」，未联系的附具体原因（暂停、身份待核、有待发内容、补答窗口内没补上、超窗没开口、静置不足…）。结果落 `state/greet-audit.json`，日志写 `proactive.audit` 与 `proactive.audit_missed`，状态接口返回 `greetAudit.text`，一行就能读：「今日 4 位好友：问候 3、回复 0、未联系 1。没联系上：四文鱼（stale-incoming）」。
+- 22 点离静默还有一小时：审计发现「本可开口却没发」的，立刻清掉 5 分钟节流并请求下一轮，不等下一轮自然到来；已过 23 点则只结算不催发。当天只审一次，开关关闭时记 `proactive.audit_disabled` 而不是报全员未联系。
+- 新增 `tests/greet-audit.test.mjs` 16 条、`tests/greet-audit-wiring.test.mjs` 6 条、`tests/proactive-context.test.mjs` 补 5 条，测试 497 → 525。
+
+## 1.4.24（2026-11-26）
+
+- **启动自检：认出「上次没善终」并强制重扫一轮。** 11-26 22:43 关 DSH 时系统日志记的是 `Application Hang 1002 · DeepSeek Harness.exe 停止与 Windows 交互并已关闭`——进程被 Windows 判未响应后结束，插件的 teardown 根本没跑（`shutdown-trace.log` 里 5 条 `plugin.apply`、0 条 `teardown.*`，而写入是同步的，所以是真没执行）。那种情况下水位停在死之前那一刻，重启建立的新基线会把这些漏掉的消息一并标成 `seen`，从外面看就是「消息消失了」。
+- 新增 `service/run-marker.mjs`：`state/run-marker.json` 记 `{state, pid, startedAt, endedAt, reason}`，启动时读上次的标记判「是否走到收尾」，收尾时写 `clean`。判定四条：无记录=首次、`clean`=正常、`running` 且 pid 不同=被强杀、文件损坏=`unreadable`（按非正常退出处理，宁可多扫一轮）。收尾自己超时（`shutdown-budget` 有步骤被放弃）写 `unclean`——那说明水位可能只落了一半。
+- 新增 `service/rescan-findings.mjs`：把「上次核对之后到达、却没进水位」的入站消息捞出来（按 id 去重、20 字预览、超过 8 条只留明细前几条）。**只记录不重发**——自动补发要过发送资格闸门，强杀恰恰把那份证据弄丢了。
+- `chat-service.begin()` 在强杀后的第一次启动额外写一条 `startup.rescan` 事件（含会话数、漏掉的条数、`delivery-uncertain` 的条数），面板的「回复处理记录」直接可读；重扫请求只发一次，私信服务晚开也不会再报。
+- 自检新增一项「上次退出方式」（`id: last_exit`）：非正常退出时给 warning，写明上次启动时刻、运行时长、本次重扫结果，并附一句「关 DSH 别用应用分组里的结束任务」。
+- 新增 `tests/run-marker.test.mjs` 18 条、`tests/rescan-findings.test.mjs` 8 条、`tests/startup-rescan-wiring.test.mjs` 4 条，测试 467 → 497。
+
+## 1.4.23（2026-11-26）
+
+- **回复处理记录按天分组。** 面板会回填最近 30 条事件，横跨两天时只显示裸 ISO，读起来像同一场会话；现在每天一个分隔标题（今天/昨天/日期），每条只显示 `HH:mm 事件 · 关键字段`，原始 JSON 收进二级折叠。
+- **事件自带本地时间。** 写入日志时补 `localAt`（MM-DD HH:mm）与 `day`（北京时间），回填旧事件时一并补算。跨零点不再靠心算。
+- **问候跳过原因能自证。** 从「最后一条只静置 1.1 小时，未到 2 小时」改成「最后一条本人发出：11-26 21:53，距今 0.3 小时，未到 2 小时」。只有日期没有时刻的消息，额外标注「按当天最晚估算」。
+- 新增 `service/event-time.mjs`（localDay / localStamp / localClock / dayLabel / groupEvents / summarizeEvent）与 `describeGreetSkip`；单测 454 → 467（E1–E9、S1–S4）。
+
+## 1.4.22（2026-11-24）
+
+- 问候前先认最后一条消息是谁发的：对方还有话没回就跳过问候，交给补答。此前那段只看静置时间（注释也写着「不再要求最后一条必须是自己发的」），于是「对方说完一小时没人回」会被当成该打招呼，问候退化成隔了一小时才回对方上一句。
+- 问候不再把最近整段对话喂给模型。原先主动开口不传 `pendingIds`，回复窗口退回固定 12 条，模型看到自己那条半截话（实测就是「啊对，是狗，」这种）就顺着续完，观感成了问候在回复几天前的消息。现在 greet 只带对方 12 小时内那一条，并剥掉正文、附件与引用之外的东西；本人发过的话一律不进上下文。
+- 提示词模板不再收到「自己上一句」的内容（greet 时传空）。防复读仍由 `avoidTexts` 的逐字比对负责，两条链路不混用。
+- `proactive.sent` / `proactive.unconfirmed` 补 `kind` 与 `contextMessages`；新增 `proactive.skipped` 记录跳过原因并按原因去重，不再每 5 分钟刷一遍。这次排查只能靠读发出文本反推是 greet 还是 reply-pending，就是因为事件里没记 `kind`。
+- 运行时把 `minIdleHours` 从 1 恢复到代码默认的 2 小时，把「刚聊到一半」排除在问候场景外（该文件在 `state/` 下，不入库）。
+- 新增 `service/proactive-context.mjs`（`greetEligibility` / `buildGreetMessages`）与 `tests/proactive-context.test.mjs` 12 条（G1–G6 资格、C1–C6 上下文），测试 442 → 454。
+
+## 1.4.21（2026-11-24）
+
+- 加退出码取证，用来定位「关 DSH 弹窗」的真正来源。11-24 11:23 与 11:39 两次关闭，崩溃日志都是 `source: host / dsh desktop host exited with 1`，6 秒后 Windows 记 `Application Hang 1002`。把宿主代码读透了：退出码 1 只有两条来路——宿主 `main()` 被 reject（会先往 stderr 打错误），或进程里某处把 `process.exitCode` 置成 1，而关闭收尾那句 `process.exit()` 不带参数、会沿用它。两次的 stderr 加起来只有四行启动日志、没有任何错误文本，所以是后者。外壳侧也核了：`fail()` 只在 `!stopping` 时报错，所以在它看来后端是「没被请求就停了」。
+- 新增 `service/exit-trace.mjs`：在插件挂载、卸载开始、卸载结束、进程退出四个点各往 `state/shutdown-trace.log` 写一行，带上当时的 `process.exitCode` 与 Node 传给 `exit` 的最终 `code`。两者不一致（如 `exitCode=0 code=1`）就说明是 `process.exit(1)` 直接给的；卸载开始就已经是 1 则说明是会话期间被置上的。文件 64KB 封顶、写失败一律静默，绝不影响退出。
+- 卸载开始时若发现退出码早已是非零，先记证据再清成 0：这是计划内关闭，非零只会让外壳误判成崩溃并弹窗。
+- 新增 `tests/exit-trace.test.mjs` 11 条，测试 431 → 442。
+
+## 1.4.20（2026-11-24）
+
+- 卸载收尾改成「绝不抛错」。宿主那侧 `dispose` 一旦 reject，`dsh desktop host` 会以退出码 1 结束，Electron 外壳随即把它当「后端异常退出」记一条 crash 并弹窗——表现和卡死很像，但根因完全不同。11-24 11:23 这次退出就是这一类：事件日志有 `Application Hang 1002`，崩溃日志是 `source: host / dsh desktop host exited with 1`，而不是之前的 `renderer exited: killed`。
+- 现在 `teardown` 整段包了 try/catch，`launchLifetime.abort()`、`personaBinding.close()`、逐个工具注销都各带兜底，出错只打一行 `[douyin] …` 到 stderr；`ctx.effect` 拿到的清理函数保证 resolve。顺带 `apply` 启动失败时的收尾也不再盖住原始错误。
+- 说明：`dsh desktop host exited with 1` 在 11-21 14:36 就出现过一次，属于早于本轮改动的老问题；两次的 stderr 里都有 `dsh: warning: 1 entry did not activate` 与 `dsh-reconnect` 的 `settingsNamespace` 导入失败，指向的是那个与本机 DSH 版本不兼容的第三方插件，不是本插件。
+
+## 1.4.19（2026-11-24）
+
+- 关 DSH 不再顺手把专用浏览器一起关掉，也不用每次启动重开窗口、重载抖音页面。原先 `chat-service.close()` 会 `stop()` 中止在途操作，而 `withPage` 的中止处理器里那句 `this.browser.close()` 对 `connectOverCDP` 来说会把 Edge 进程一起带走。于是每次退出都留下「宿主进程还在、浏览器已经没了」的半死状态：11-24 11:07 重启后第一次读取直接撞 `locator.count: Target page, context or browser has been closed`。
+- 三条路都实测过（playwright-core 1.64）：`browser.close()` 会连 Edge 一起关；`browser._connection.close()` 能让 Edge 和页面都活着，但同一进程之后再 `connectOverCDP` 永久失败（反复报 Target page … closed）；只丢本地引用则浏览器、页面都留着，同进程重连也正常。所以退出与卸载走第三条——控制器带 `detaching` 标记时中止处理只放行不关浏览器，`close({ keepBrowser: true })` 走 `detachBrowser()` 只放掉引用。好友互动、自动观看、续火花各有自己的 abort，靠同一个控制器标记兜住，不用逐个改调用点。`connectDedicatedBrowser` 里那条「取消后收掉迟到的连接」也一并跳过，否则它同样会把 Edge 带走。
+- 「页面/浏览器已经没了」这类原始报错不再算启动失败。`locator.count: Target page, context or browser has been closed` 之前被记成 `service.start_failed`，实际只是上一次连接的残留；现在补成 `BROWSER_GONE` 并按可恢复处理，和「专用浏览器未运行」一样记 `service.deferred` 等下次自动重试。轮询里撞上它也不再把这个联系人标成 `paused`（发送中的仍标 `delivery_uncertain`），只记一条「专用浏览器已关闭，本轮跳过」。
+- 顺手收口：`spark-service.close()` 里也有同款没有上限的 `while (starting)`，加 1.1 秒死线，别再拖住宿主退出。
+- 新增 `service/browser-session.mjs` 与 `tests/browser-session.test.mjs` 12 条，测试 419 → 431。
+
+## 1.4.18（2026-11-24）
+
+- 关闭 DSH 不再卡死到被系统强杀。此前插件的清理链路全是无上限的 `await`：`chat-service.close()` 里那句 `while (busy || starting || groupVideos.running)` 根本没有退出条件，只要当前轮询还卡在页面上（典型是先关掉专用 Edge，`evaluate` 要等 CDP 传输层超时），DSH 退出就会被它拖住。Windows 那边 5 秒就判「未响应」，随后强杀进程，正在写的状态文件停在半截——这就是关闭时反复看到「文件损坏」的来源。实测 11-21 22:36、11-22 16:29／16:45／17:10／17:25、11-23 21:44／22:01 每次关闭都留下一条 `Application Hang 1002`，DSH 自己的 crash log 同时记 `renderer exited: killed`。
+- 现在整条关闭链路共用一份 3 秒预算：等待轮询、队列、暂停观看、关浏览器、各子服务、宿主 teardown 逐级计时。超时只放弃等待、不抛错，后面的清理照做；真出错才记错误。等待轮询那一步另外设本地死线，race 先返回时 20ms 自旋不会在后台空转。
+- 超时了哪几步、各等多久，会以一行摘要写进宿主 stderr（`[douyin] 关闭预算 3000ms，超时 N 步（…）`），下次排查不用再对着时间线猜。
+- 顺手修：`chat-read-foreground.json` 曾被带 BOM 的编辑器写过，`JSON.parse` 直接抛错，导致用户的只读豁免被静默当成「未开启」；现在读取前剥 BOM。
+- 新增 `service/shutdown-budget.mjs` 与 `tests/shutdown-budget.test.mjs` 9 条（含「busy 恒为 true 时 close 仍按时返回」的回归），测试 410 → 419。
+
+## 1.4.17（2026-11-23）
+
+- 修复「对方回了消息却一直不回」：补答的输入框守卫原来把「有焦点 且 页面有系统焦点」当成本人正在打字。实测这条判据不成立——专用 Edge 窗口最小化时 `document.hasFocus()` 仍可能为 true，于是自己发完消息留在输入框里的光标被误判，对方 22:03 回的「那不是狗吗？」被每分钟跳过一次，十几分钟没回出去。现在只认「输入框里有草稿」和「有附件／文件弹窗」两种证据，焦点降为观察字段（`focusOnly`）。发送前那道复查仍在，真的开始打字依然会被拦下。
+- 补答被挡时的日志不再每分钟刷一条：同一条消息、同一个原因 10 分钟内只记一次，超过窗口或原因变化才重新记。此前一条被挡的补答能把 `chat-events.jsonl` 按分钟灌满，还看不出一直是同一件事。
+- 新增 `chat/catchup-notice.mjs`（去重纯函数）与 `tests/catchup-notice.test.mjs` 6 条；C5 用例按实测结论改写。测试 404 → 410。
+
+## 1.4.16（2026-11-23）
+
+- 日常问候不再复读旧话：问候生成前会把本会话最近发过的原话列给模型，另加一层发送前硬校验，逐字重复（只差标点、空格、全半角、表情也算）的那句直接丢弃。此前出现过把两天前说过的“空气管饱，主打一个低碳水”原样再发一遍的情况，对方一眼就能看出是机器在复读。
+- 复读拦下后不再每 5 分钟重试到深夜：同一会话同一天最多给两次机会，仍只能重复旧话就当天暂停问候，并记一条 `proactive.repeat_gave_up`；第二天自动恢复。只拦逐字重复，语义相近的正常寒暄不受影响，短语气词（“嗯”“哈哈”）也不拦。
+- 自己发出去的消息现在会带发送时间。此前写回会话记录时缺 `sentAt`，问候判断“静置多久”算不出结果，会话也显示成没有时间，要等下一次读会话靠页面回填。
+- 新增 `service/proactive-repeat.mjs` 与 `tests/proactive-repeat.test.mjs` 9 条，测试 395 → 404。
+
+## 1.4.15（2026-11-23）
+
+- 旧待答不再无声空转：补答重试到上限 20 次后转为人工核对，重试间隔由 5 分钟降到 6 小时一次，只报一次 `backlog.needs_review` 事件；之后若证据真的出现，仍会自动补答。此前一条永远等不到证据的旧待答会每 5 分钟重试一次，界面一直显示“正在自动整理待答”，日志里没有任何记录。
+- 会话状态区分两种情形：等待中仍是“正在自动整理待答。”，到达上限后改为“有旧消息一直等不到可靠证据，需人工核对。”，不再让空转看起来像在正常处理。
+- 读取成功后清空上一轮的延后原因。此前因“专用浏览器在前台”“消息页未打开”被延后时写入的原因从不清理，窗口早已恢复，界面还挂着过期提示，看起来像一直被阻断。
+- 退避与终态判定抽成纯函数 `backlogRetryStep()`（`evidence/unanswered-ledger.mjs`），新增 U12–U16 五条测试，测试 390 → 395。
+
+## 1.4.14（2026-11-23）
+
+- 修复“点了打开抖音浏览器，什么都没出现”：专用 Edge 窗口被最小化时，`bringToFront` 只激活标签、不会取消最小化，于是窗口明明在运行也像打不开。现在显式打开（准备页／既有作品页／自主观看页三条路径）都会把最小化的窗口还原为普通状态，其余窗口状态（普通、最大化、全屏）一律不动，保留用户自己的选择。还原失败不影响打开本身。
+- 启动流程加了可查的诊断：每次拉起宿主、宿主自报启动失败、记录说“就绪”但端口无响应、最后超时，都会往 `browser-host.log` 写一行带时间与 pid 的记录，下次出问题不用再靠猜。
+- 宿主自己上报启动失败时立刻返回真实原因，不再陪它等满 25 秒；记录里“就绪 + 进程还在 + 调试端口不应答”这种坏掉的旧宿主，6 秒后直接给出可操作结论（关闭专用窗口后重试）。
+- 新增 `tests/window-reveal.test.mjs` 7 条（最小化还原、普通/最大化/全屏不动、还原失败如实报告、会话释放、取消即停、页面已关安全返回），测试 383 → 390。
+
 ## 未发布（R3：锁自愈与统一，**行为有变更**）
 
 - 新增 `service/state-lock.mjs`：进程间锁的唯一实现（探活 / 落盘 / 接管 / 释放）。此前同一个五行探活函数被抄成了 6 份。2026-11-21 只给回复控制锁修了「持有者已退出则自愈」，评论发布锁仍是 `EEXIST` 直接抛——**进程崩一次，之后每一次评论都被拒**，只能手删 `state/comment-post.guard`。

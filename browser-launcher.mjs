@@ -21,11 +21,13 @@ function abortable(pending, signal, lateResult) {
   });
 }
 
-// 连接仍只指向已核对归属的专用 CDP；取消时仅断开新建连接，不关闭 Edge 进程。
-export async function connectDedicatedBrowser(endpoint, { signal, connect = (url, options) => chromium.connectOverCDP(url, options) } = {}) {
+// 连接仍只指向已核对归属的专用 CDP；取消时收掉这条刚建立的连接。
+// 注意 browser.close() 对 connectOverCDP 会连 Edge 进程一起关；卸载期间（keepBrowser）不能这么做，
+// 否则每次退出又把浏览器带走，下次启动只能重开窗口、重载页面。
+export async function connectDedicatedBrowser(endpoint, { signal, keepBrowser = false, connect = (url, options) => chromium.connectOverCDP(url, options) } = {}) {
   cancelled(signal);
   try {
-    return await abortable(connect(endpoint, { timeout: CONNECT_TIMEOUT, noDefaults: true }), signal, browser => browser.close().catch(() => {}));
+    return await abortable(connect(endpoint, { timeout: CONNECT_TIMEOUT, noDefaults: true }), signal, browser => { if (keepBrowser) return; browser.close().catch(() => {}); });
   } catch (error) {
     cancelled(signal);
     throw new Error(error?.name === 'TimeoutError'
@@ -34,8 +36,34 @@ export async function connectDedicatedBrowser(endpoint, { signal, connect = (url
   }
 }
 
-function installPreparePause({ label, token, claimInitial = false }) {
-  if (location.origin !== 'https://www.douyin.com' && !(claimInitial && location.href === 'about:blank')) return;
+// 显式打开窗口时，把被最小化的专用窗口还原回来。
+// 为什么不能只靠 bringToFront：CDP 的 Page.bringToFront 只激活标签，不会取消窗口最小化，
+// 于是用户点“打开抖音浏览器”实际什么都没看到，只能当成打不开。
+// 只处理最小化，其余状态（普通/最大化/全屏）一律不碰，保留用户自己的窗口选择。
+export async function revealManagedWindow(page, { signal, newPageSession, newBrowserSession } = {}) {
+  const browser = page?.context?.()?.browser?.();
+  if (!browser || page.isClosed?.()) return { revealed: false, windowState: null };
+  const openPage = newPageSession || (target => target.context().newCDPSession(target));
+  const openBrowser = newBrowserSession || (target => target.newBrowserCDPSession());
+  signal?.throwIfAborted();
+  let pageSession, browserSession;
+  try {
+    pageSession = await openPage(page);
+    const { targetInfo } = await pageSession.send('Target.getTargetInfo');
+    browserSession = await openBrowser(browser);
+    const { windowId } = await browserSession.send('Browser.getWindowForTarget', { targetId: targetInfo.targetId });
+    const before = await browserSession.send('Browser.getWindowBounds', { windowId });
+    if (before.bounds.windowState !== 'minimized') return { revealed: false, windowState: before.bounds.windowState };
+    signal?.throwIfAborted();
+    await browserSession.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+    const after = await browserSession.send('Browser.getWindowBounds', { windowId });
+    return { revealed: after.bounds.windowState === 'normal', windowState: after.bounds.windowState };
+  } finally {
+    for (const session of [pageSession, browserSession]) { try { await session?.detach(); } catch { /* 会话已随页面关闭。 */ } }
+  }
+}
+
+function installPreparePause({ label, token, claimInitial = false }) {  if (location.origin !== 'https://www.douyin.com' && !(claimInitial && location.href === 'about:blank')) return;
   if (window.name !== label && !(claimInitial && !window.name)) return;
   window.name = label;
   if (window.__dafeiyuPreparePauseInstalled) return;
@@ -84,11 +112,17 @@ export class BrowserLauncher {
     }
     return null;
   }
+  async reveal(page, signal) {
+    cancelled(signal);
+    await abortable(page.bringToFront(), signal);
+    // 最小化的窗口 bringToFront 不会还原；显式打开必须让用户真的看到窗口。
+    try { return await revealManagedWindow(page, { signal }); } catch { return { revealed: false, windowState: null }; }
+  }
   async showWatch(browser, worker, signal) {
     if (!['api', 'dsh'].includes(worker.source)) throw new Error('自主观看入口无效，未改动浏览器。');
     const page = await findSharedPage(browser, worker.source, signal);
     if (!page) throw new Error('自主观看正在运行，但没有找到它的原入口页。请先从原入口检查或停止这一轮后重试。');
-    cancelled(signal); await abortable(page.bringToFront(), signal);
+    await this.reveal(page, signal);
     return { opened: true, mode: 'watch', reused: true, paused: null, watchPreserved: true, sessionChanged: false, message: '已显示当前自主观看窗口，播放和轮次保持原状。' };
   }
   async existingWatchPage(browser, signal) {
@@ -146,7 +180,7 @@ export class BrowserLauncher {
     if (worker) return this.showWatch(browser, worker, signal);
     const context = browser.contexts()[0];
     if (!context) throw new Error('专用 Edge 没有可用资料窗口，请在专用窗口完成系统提示后重试。');
-    if(this.preferExistingWatchPage){const existing=await this.existingWatchPage(browser,signal);if(existing){cancelled(signal);await abortable(existing.bringToFront(),signal);return{opened:true,mode:'watch',reused:true,paused:null,watchPreserved:true,activeWatch:false,sessionChanged:false,message:'已显示既有作品页，播放、草稿和页面保持原状。'};}}
+    if(this.preferExistingWatchPage){const existing=await this.existingWatchPage(browser,signal);if(existing){await this.reveal(existing,signal);return{opened:true,mode:'watch',reused:true,paused:null,watchPreserved:true,activeWatch:false,sessionChanged:false,message:'已显示既有作品页，播放、草稿和页面保持原状。'};}}
     let page = await this.findPage(browser, PREPARE_PAGE_NAME, signal), reused = Boolean(page), claimable = false;
     worker = this.getWatchState(); if (worker) return this.showWatch(browser, worker, signal);
     if (!page) {
@@ -168,7 +202,7 @@ export class BrowserLauncher {
     if (!paused.paused) throw new Error('专用准备页的视频未能暂停，请在该页手动暂停后重试。');
     if(claimable&&token){const proof=await abortable(page.evaluate(()=>({url:location.href,timeOrigin:performance.timeOrigin})),signal);this.preparedOwnership.set(page,{token,...proof});}
     worker = this.getWatchState(); if (worker) return this.showWatch(browser, worker, signal);
-    cancelled(signal); await abortable(page.bringToFront(), signal);
+    await this.reveal(page, signal);
     return { opened: true, mode: 'prepare', reused, paused: true, watchPreserved: false, sessionChanged: false, message: '专用抖音入口已打开，入口视频保持暂停。请在此手动登录或完成验证，准备好后再开始有限观看。' };
   }
 }

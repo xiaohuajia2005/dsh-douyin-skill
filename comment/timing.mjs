@@ -30,6 +30,9 @@ export const COMMENT_TIMING = Object.freeze({
   stableTimeoutMs: 3000,
   // 激活空的评论输入区后，等待编辑器出现的上限。
   activationTimeoutMs: 1500,
+  // 拿到评论输入区之前的上限：没有输入框时先直达作品详情页，详情页的评论区约 3s 才渲染，
+  // 所以这条要明显长于 activationTimeoutMs，否则等于没等。
+  composerTimeoutMs: 12000,
   // 等待发布控件可用的上限。
   enableTimeoutMs: 3000,
   // 键入延迟：逐个字符输入，模拟真人节奏。

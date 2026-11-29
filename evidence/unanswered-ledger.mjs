@@ -33,3 +33,31 @@ export const unansweredRecordId=(contactId,item)=>createHash('sha256').update(JS
 export function unansweredItems(watermarks,policy){const items=[];for(const contact of policy.allowlist){const mark=watermarks.contacts?.[contact.id];for(const item of mark?.unanswered||[])items.push({contact,item,recordId:unansweredRecordId(contact.id,item)});}return items;}
 export function unansweredSnapshot(items){return createHash('sha256').update(items.filter(entry=>isOpenBacklogRecord(entry.item)).map(entry=>entry.recordId).sort().join('\n')).digest('hex');}
 export function unansweredPreview(item){const messages=Array.isArray(item?.incoming)?item.incoming:[];const text=messages.find(message=>typeof message?.text==='string'&&message.text.trim());if(text)return{preview:text.text.trim().slice(0,160),previewNote:'本地保留的文字预览，仅用于核对；不会自动补发。'};const kinds=[...new Set(messages.map(messageKind))];return{preview:null,previewNote:kinds.length?`${kinds.join('、')}消息没有可显示的文字正文，未做识别或猜测。`:'本地没有这条消息的可显示内容，未做识别或猜测。'};}
+
+// ============================================================
+// 积压进入"需人工核对"的退避策略（1.4.15）
+//
+// 背景：补答要等"可靠证据或实发出站"，等不到就一直原地等待。原来的退避到 5 分钟就封顶，
+// 于是一条永远等不到证据的旧待答会每 5 分钟无声重试一次，界面上永远显示"正在自动整理待答"，
+// 日志里一个字都没有——既空转又查不到。
+//
+// 现在的规则：重试次数到上限后把队列标成 needs-review，间隔降到 6 小时一次，
+// 并且只报一次事件，让界面和日志都能说清"这些旧消息需要人工核对"。证据真出现时仍会自动补答。
+// 纯函数，便于离线测试。
+// ============================================================
+export const BACKLOG_RETRY_CAP = 20;
+export const BACKLOG_REVIEW_PAUSE_MS = 6 * 60 * 60 * 1000;
+export function backlogRetryStep(queue, now = Date.now()) {
+  const previous = Number.isSafeInteger(queue?.retryCount) && queue.retryCount > 0 ? queue.retryCount : 0;
+  const retryCount = Math.min(BACKLOG_RETRY_CAP, previous + 1);
+  const needsReview = retryCount >= BACKLOG_RETRY_CAP;
+  return {
+    retryCount,
+    state: needsReview ? 'needs-review' : 'waiting',
+    nextRetryAt: new Date(now + (needsReview ? BACKLOG_REVIEW_PAUSE_MS : Math.min(300_000, 5_000 * 2 ** Math.min(retryCount - 1, 6)))).toISOString(),
+    needsReview,
+    firstNotice: needsReview && queue?.state !== 'needs-review',
+  };
+}
+export const backlogNeedsReview = mark => mark?.autoBacklog?.state === 'needs-review';
+export const backlogContactReason = mark => backlogNeedsReview(mark) ? '有旧消息一直等不到可靠证据，需人工核对。' : '正在自动整理待答。';

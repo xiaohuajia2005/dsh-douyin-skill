@@ -4,7 +4,7 @@ import path from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
-import { BrowserController } from './core.mjs?v=9';
+import { BrowserController } from './core.mjs?v=10';
 import { messageFingerprint, messageContent, messageWatermark, compareMessageWatermark } from './chat-message.mjs';
 import { MessageIdentityTracker } from './message-tracker.mjs';
 import { normalizePublicRow } from './evidence/rows.mjs';
@@ -21,7 +21,10 @@ export { analyzeConversationDay } from './service/day-decision.mjs';
 // 发送消息仍然严格走后台检查，开关对这个文件里的发送路径无效。
 function readInForeground() {
   try {
-    const value = JSON.parse(fs.readFileSync(path.join(resolveRuntimePaths().stateDir, 'chat-read-foreground.json'), 'utf8'));
+    // 这个文件 2026-11-16 被带 BOM 的编辑器写过，JSON.parse 会直接抛错，
+    // 按异常当「未开启」会把用户的只读豁免静默吞掉。读之前先剥 BOM。
+    const raw = fs.readFileSync(path.join(resolveRuntimePaths().stateDir, 'chat-read-foreground.json'), 'utf8');
+    const value = JSON.parse(raw.replace(/^\uFEFF/, ''));
     return value?.enabled === true;
   } catch { return false; }
 }
@@ -63,6 +66,13 @@ function chatAudioFormat(bytes) {
   return null;
 }
 const readableDraft = value => value.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '').trim();
+
+// 输入框是 ace-line 富文本，它表达不了"两段之间空一行"：写进去 "甲\n\n乙"，DOM 里只落成
+// 两个段落，回读就是 "甲\n乙"。所以回读比对必须先把连续空行压平，否则模型每次分两段写，
+// 都会被判成"回读不一致"而整条不发出——2026-11-27 实测：未发出的 12 条正文里有 10 条是
+// 这种两段式，一次都没发出去过（23:00 前那三次失败就是它）。
+// 只压空行，不动单换行：单换行输入框能如实保存，改了就变成掩盖真差异。
+export const composerComparable = value => readableDraft(String(value ?? '').replace(/\r\n?/g, '\n')).replace(/\n{2,}/g, '\n').trim();
 
 // 只读：看当前会话输入框里有没有人在写。不输入、不点击、不按键、不切会话。
 // 页内序列化代码抓不到模块作用域，所以零宽字符清理在这里重复一份，
@@ -323,6 +333,72 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
   const stableKey = conversationNativeId ? `native:${conversationNativeId}` : identityKey ? `rendered:${identityKey}` : conversationType === 'direct' && profileUrl ? `user:${profileUrl}` : null;
   if (!header || identityConflict || (!stableKey && !allowWeak) || expectedKey && (stableKey !== expectedKey || conversationType !== expectedType || expectedRenderedKey && identityKey && identityKey !== expectedRenderedKey)) return { ...identity, messages: [], identityUnavailable: true, loading: false };
   let timestamp = null;
+  // 把页面展示时间换算成真实发送时刻：静置、补答、问候都以消息实际发布时间为基准，
+  // 不从插件启动或当前时刻重新起算。只做可验证的换算，认不出的格式返回 null，
+  // 由上层按「没有可信发布时间」处理，不拿启动时间顶替。
+  const resolveSentTime = (raw) => {
+    if (raw === null || raw === undefined) return null;
+    const text = String(raw).replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 48) return null;
+    const now = new Date(), nowMs = now.getTime();
+    const toIso = date => Number.isFinite(date?.getTime?.()) ? date.toISOString() : null;
+    const atDate = (base, hours, minutes) => toIso(new Date(base.getFullYear(), base.getMonth(), base.getDate(), hours, minutes, 0, 0));
+    const endOfDay = base => toIso(new Date(base.getFullYear(), base.getMonth(), base.getDate(), 23, 59, 59));
+    let m;
+    // 0) 原生 Unix 时间戳（秒或毫秒）。
+    if (/^\d{10}$/.test(text)) return { iso: new Date(Number(text) * 1000).toISOString(), precision: 'second' };
+    if (/^\d{13}$/.test(text)) return { iso: new Date(Number(text)).toISOString(), precision: 'second' };
+    // 1) 绝对时间（ISO / 带年份 / 英文月份）。只有日期没有时刻的，按当天最晚算，静置更保守。
+    const absolute = /^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(日)?([ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(text) || /^[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}/.test(text);
+    if (absolute) {
+      const hasClock = /\d{1,2}:\d{2}/.test(text);
+      const normalized = text.replace(/(\d{1,2})时(\d{1,2})分?/g, '$1:$2').replace(/年|月/g, '-').replace(/日/g, '').replace(/\//g, '-');
+      const parsed = Date.parse(normalized);
+      if (!Number.isFinite(parsed)) return null;
+      if (!hasClock) { const d = new Date(parsed); return { iso: toIso(new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59)), precision: 'day' }; }
+      return { iso: new Date(parsed).toISOString(), precision: 'second' };
+    }
+    // 2) 相对时长：N 分钟前 / N 小时前 / N 天前 / 刚刚。
+    if ((m = /^(\d{1,3})\s*分钟前$/.exec(text))) return { iso: new Date(nowMs - Number(m[1]) * 60_000).toISOString(), precision: 'minute' };
+    if ((m = /^(\d{1,2})\s*小时前$/.exec(text))) return { iso: new Date(nowMs - Number(m[1]) * 3_600_000).toISOString(), precision: 'minute' };
+    if ((m = /^(\d{1,2})\s*天前$/.exec(text))) return { iso: new Date(nowMs - Number(m[1]) * 86_400_000).toISOString(), precision: 'day' };
+    if (/^刚刚$/.test(text)) return { iso: new Date(nowMs).toISOString(), precision: 'minute' };
+    // 3) 今天 / 昨天 / 前天，可带 HH:mm；没有时刻的按当天最晚算。
+    if ((m = /^(今天|昨天|前天)\s*(?:(\d{1,2}):(\d{2}))?/.exec(text))) {
+      const shift = m[1] === '今天' ? 0 : m[1] === '昨天' ? -1 : -2;
+      const base = new Date(now.getFullYear(), now.getMonth(), now.getDate() + shift);
+      if (m[2]) { const iso = atDate(base, Number(m[2]), Number(m[3])); return iso ? { iso, precision: 'minute' } : null; }
+      const iso = endOfDay(base); return iso ? { iso, precision: 'day' } : null;
+    }
+    // 4) 星期几：取近 7 天内最近一次。
+    if ((m = /^(?:星期|周)([一二三四五六日天])\s*(?:(\d{1,2}):(\d{2}))?/.exec(text))) {
+      const target = '日一二三四五六'.indexOf(m[1] === '天' ? '日' : m[1]);
+      if (target >= 0) {
+        const delta = (now.getDay() - target + 7) % 7;
+        const base = new Date(now.getFullYear(), now.getMonth(), now.getDate() - delta);
+        const iso = m[2] ? atDate(base, Number(m[2]), Number(m[3])) : endOfDay(base);
+        return iso ? { iso, precision: m[2] ? 'minute' : 'day' } : null;
+      }
+    }
+    // 5) 月日（M月D日 / M-D）：算出未来时间就回退上一年。
+    if ((m = /^(\d{1,2})[-/月](\d{1,2})(?:日)?\s*(?:(\d{1,2}):(\d{2}))?$/.exec(text))) {
+      const month = Number(m[1]), day = Number(m[2]);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        let year = now.getFullYear();
+        const build = () => m[3] ? atDate(new Date(year, month - 1, day), Number(m[3]), Number(m[4])) : endOfDay(new Date(year, month - 1, day));
+        let iso = build();
+        if (iso && Date.parse(iso) > nowMs + 3_600_000) { year -= 1; iso = build(); }
+        return iso ? { iso, precision: m[3] ? 'minute' : 'day' } : null;
+      }
+    }
+    // 6) 纯时刻 HH:mm：今天的消息只显示时刻；算出未来就视为昨天。
+    if ((m = /^(\d{1,2}):(\d{2})$/.exec(text))) {
+      const iso = atDate(now, Number(m[1]), Number(m[2]));
+      if (iso && Date.parse(iso) > nowMs + 5 * 60_000) return { iso: atDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1), Number(m[1]), Number(m[2])), precision: 'minute' };
+      return iso ? { iso, precision: 'minute' } : null;
+    }
+    return null;
+  };
   const messages = [];
   const dataField = (object, key) => {
     if (!object || typeof object !== 'object') return undefined;
@@ -526,6 +602,11 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
     const ownTimestamp = box.getAttribute('data-sent-at') || box.getAttribute('data-timestamp') || node.getAttribute('data-sent-at') || modelTimestamp;
     const ownTimeNode = box.querySelector('[class*="MessageBoxTimetimeLayout"],time');
     const ownTime = ownTimeNode?.getAttribute('datetime') || clean(ownTimeNode?.textContent);
+    // 优先原生 createdAt，其次本条消息自己的时间文本，最后才借分组时间标签。
+    const ownResolved = resolveSentTime(ownTimestamp) || resolveSentTime(ownTime);
+    const groupResolved = ownResolved ? null : (!newestFirst ? resolveSentTime(timestamp) : null);
+    const sentTimestamp = ownResolved?.iso || groupResolved?.iso || null;
+    const sentPrecision = ownResolved?.precision || groupResolved?.precision || null;
     const dated = ownTimestamp || ownTime || (!newestFirst ? timestamp : null);
     let member = null;
     if (identity.isGroup) {
@@ -548,12 +629,12 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
       return own(info, 'uid') === selfUid && own(info, 'con_id') === modelConversationId && Number.isSafeInteger(start) && start >= 0 && Number.isSafeInteger(length) && length > 0 && start + length <= parsedText.length && /^[@＠]/.test(parsedText.slice(start, start + length)) && mentionLabels.includes(clean(parsedText.slice(start, start + length)));
     });
     const mentionedSelf = Boolean(identity.isGroup && (nativeSelfMention || [...box.querySelectorAll('[data-mention-self="true"],[data-is-self-mention="true"],[data-e2e="mention"][data-self="true"]')].some(element => !element.closest(quoteSelector))));
-    messages.push({ nativeId, direction, sender: direction, text, kind, media, timestamp: ownTimestamp || timestamp, order, domIndex: order, domPosition: messages.length, orderMode: list ? 'relative' : 'absolute',
+    messages.push({ nativeId, direction, sender: direction, text, kind, media, timestamp: sentTimestamp || ownTimestamp || timestamp, order, domIndex: order, domPosition: messages.length, orderMode: list ? 'relative' : 'absolute',
       ...(nativeServerMessageBound && modelTimestamp ? { nativeServerMessageBound: true, nativeCreatedAt: modelTimestamp } : {}),
       ...(clientId ? { clientId } : {}), ...(direction==='outgoing'&&modelBound?{serverConfirmed:typeof serverId==='string'&&/^[1-9]\d{0,63}$/.test(serverId)}:{}),
       ...(reference ? { reference } : {}), ...(nonReplyableNotice ? { nonReplyableNotice: true } : {}),
       ...(identity.isGroup ? { member, mentionedSelf } : {}),
-      dateEvidence: { raw: dated || timestamp || '', kind: dated ? /^今天(?:\s|$)/.test(dated) ? 'today' : /^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/.test(dated) ? 'absolute' : 'unknown' : 'unknown', source: ownTimestamp ? 'message-attribute' : ownTime ? 'message-time' : !newestFirst ? 'group-label' : 'unverified-group-label' },
+      dateEvidence: { raw: dated || timestamp || '', kind: sentTimestamp ? 'absolute' : dated ? /^今天(?:\s|$)/.test(dated) ? 'today' : /^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/.test(dated) ? 'absolute' : 'unknown' : 'unknown', source: ownResolved ? ownTimestamp ? 'message-attribute' : 'message-time' : groupResolved ? 'group-label' : ownTimestamp ? 'message-attribute' : ownTime ? 'message-time' : !newestFirst ? 'group-label' : 'unverified-group-label', ...(sentPrecision ? { precision: sentPrecision } : {}) },
       failed: Boolean(box.querySelector('[class*="sendFail"],[class*="SendFail"],[data-e2e="message-failed"]')),
       pending: Boolean(box.querySelector('[class*="sending"],[class*="Sending"],[data-e2e="message-pending"]')) });
   }
@@ -1025,6 +1106,13 @@ export class ChatBrowser {
     if (await row.count() !== 1) throw new Error('指定会话不是唯一匹配，已停止操作。');
     const current = await page.evaluate(readChatIdentityDom);
     if (refresh || !matches(current)) {
+      // 2026-11-28：窄窗口下抖音用移动布局，正在打开的会话层（data-stack-layer="chat"）
+      // 会整个盖住会话列表。这时直接点列表行必然被判定「被遮挡」，Playwright 要白等满
+      // 5 秒 actionability 超时，才落到下面 catch 里返回列表、重查、再点一次。
+      // 每切一个会话多花约 6.5 秒，4 个会话一轮就是 26 秒，期间聊天窗口锁一直被占，
+      // 用户点什么都在排队（当天实测锁占用率 72%，单次持有 36 秒）。
+      // 先返回列表再点：实测 8900ms → 2400ms，结果不变。
+      await this.returnToConversationList(page);
       try { await row.click({ timeout: 5000 }); }
       catch {
         await this.returnToConversationList(page);
@@ -1749,7 +1837,16 @@ export class ChatBrowser {
         stop(signal);
         failureStage = 'identity';
         const ready = await page.evaluate(readConversationDom, { ...expectedDomIdentity(contact), allowWeak: weak });
-        if (!matches(ready) || readableDraft(await editor.innerText()) !== readableDraft(message)) throw new Error('发送前身份或输入文字回读不一致。');
+        // 身份与文字分开报：这两件事原来共用一句话，日志里只留 "身份或文字不一致"，
+        // 谁都不知道该去查会话还是查输入框（2026-11-27 排查花了很久就是这个原因）。
+        if (!matches(ready)) throw new Error(`发送前会话身份核对未通过（读到：${ready?.displayName || '无标题'}${ready?.identityUnavailable ? '；身份不可用' : ''}${ready?.identityConflict ? '；身份自相矛盾' : ''}）。`);
+        const typed = composerComparable(await editor.innerText());
+        const intended = composerComparable(message);
+        if (typed !== intended) {
+          failureStage = 'draft';
+          const preview = value => value.replace(/\n/g, '⏎').slice(0, 40);
+          throw new Error(`输入框回读与待发内容不一致（期望 ${[...intended].length} 字「${preview(intended)}」，实际 ${[...typed].length} 字「${preview(typed)}」）。`);
+        }
         await this.verifyContactBinding(page, contact, expectedContact, weak);
         failureStage = 'watermark';
         const readyMessages = this.publicMessages(recipientId, ready.messages);
@@ -1878,7 +1975,9 @@ export class ChatBrowser {
         const checkPendingInput = async () => {
           if (clicked && await inputDispatched()) return;
           await authorized('monitor');
-          if (await editor.count() !== 1 || await send.count() !== 1 || readableDraft(await editor.innerText()) !== readableDraft(message)) throw new Error('等待期间发送按钮或草稿发生变化，未发送。');
+          // 与写入后的首次回读同口径：输入框（ace-line）表达不了段间空行，
+          // 这里若继续逐字比，两段式正文会一路走到这一步才被判"草稿变化"（2026-11-27 23:03 实例）。
+          if (await editor.count() !== 1 || await send.count() !== 1 || composerComparable(await editor.innerText()) !== composerComparable(message)) throw new Error('等待期间发送按钮或草稿发生变化，未发送。');
           const current = await page.evaluate(readConversationDom, { ...expectedDomIdentity(contact), allowWeak: weak }), blockers = await page.evaluate(readChatBlockers);
           if (clicked && await inputDispatched()) return;
           if (blockers.loginRequired || blockers.verificationRequired || !matches(current) || current.displayName !== ready.displayName) throw new Error('等待期间会话身份或页面许可发生变化，未发送。');
@@ -1950,7 +2049,7 @@ export class ChatBrowser {
             draftCleanup = readableDraft(await editor.innerText()) ? 'not-cleared' : 'cleared';
           } else draftCleanup = 'cleared';
         } catch { draftCleanup = 'unavailable'; }
-        const failureCode = precheckFailureCode || { fill: 'CHAT_INPUT_FILL_FAILED', identity: 'CHAT_IDENTITY_OR_DRAFT_CHECK_FAILED', watermark: 'CHAT_WATERMARK_CHANGED', button: 'CHAT_SEND_BUTTON_UNAVAILABLE', trial: 'CHAT_SEND_BUTTON_NOT_INTERACTABLE', authorization: 'CHAT_FINAL_AUTHORIZATION_REJECTED', dispatch: 'CHAT_SEND_INPUT_UNCERTAIN', readback: 'CHAT_RECEIPT_READBACK_FAILED' }[failureStage] || 'CHAT_PRECHECK_FAILED';
+        const failureCode = precheckFailureCode || { fill: 'CHAT_INPUT_FILL_FAILED', identity: 'CHAT_IDENTITY_OR_DRAFT_CHECK_FAILED', draft: 'CHAT_DRAFT_READBACK_MISMATCH', watermark: 'CHAT_WATERMARK_CHANGED', button: 'CHAT_SEND_BUTTON_UNAVAILABLE', trial: 'CHAT_SEND_BUTTON_NOT_INTERACTABLE', authorization: 'CHAT_FINAL_AUTHORIZATION_REJECTED', dispatch: 'CHAT_SEND_INPUT_UNCERTAIN', readback: 'CHAT_RECEIPT_READBACK_FAILED' }[failureStage] || 'CHAT_PRECHECK_FAILED';
         const detail = String(error?.message || '');
         // 2026-11-22：具体失败原因要能落盘，否则上层只能看到兜底码，无法定位。
         const failureDetail = detail.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 300);
@@ -1962,10 +2061,10 @@ export class ChatBrowser {
       }
     }, { signal, launch: !backgroundOnly, create: !backgroundOnly });
   }
-  async close() {
+  async close({ budget, keepBrowser = false } = {}) {
     const results = await Promise.allSettled([...this.incomingCleanup].map(cleanup => cleanup()));
     results.push(...await Promise.allSettled([...this.voiceCaptures.keys()].map(id => this.releaseVoiceCapture(id))));
-    try { await this.controller.close(); }
+    try { await this.controller.close({ budget, keepBrowser }); }
     finally { const failed = results.find(result => result.status === 'rejected'); if (failed) throw new Error('部分私信临时资源尚未清理，请关闭占用文件后重试。', { cause: failed.reason }); }
   }
 }

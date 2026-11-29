@@ -1,4 +1,4 @@
-import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=18';
+import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=19';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
@@ -6,15 +6,18 @@ import { createNativeWatchDecision } from './native-watch-decision.mjs';
 import { prepareVideoFrames } from './video-storyboard.mjs';
 import { createNativeSparkGreeting } from './native-spark-greeting.mjs?v=10';
 import { bindNativePersonaContext } from './native-persona-context.mjs';
-import { createNativeSettingsRoute } from './native-settings.mjs?v=18';
+import { createNativeSettingsRoute } from './native-settings.mjs?v=20';
 import { NativeModelSettings } from './native-model-settings.mjs?v=10';
 import { bindNativeSettingsRoutes } from './native-settings-transport.mjs?v=18';
 import { randomUUID } from 'node:crypto';
 import { ScheduledWatch } from './scheduled-watch.mjs';
 import { FriendInteractions } from './friend-interactions.mjs';
 import { UsageLedger } from './usage-ledger.mjs';
-import { DiagnosticsService } from './diagnostics.mjs?v=18';
+import { DiagnosticsService } from './diagnostics.mjs?v=19';
 import { WatchOptions } from './watch-options.mjs';
+import { createShutdownBudget, formatShutdownReport } from './service/shutdown-budget.mjs';
+import { installExitTrace, staleExitCode, EXIT_TRACE_FILE } from './service/exit-trace.mjs';
+import { beginRun, finishRun, describeUncleanRun, RUN_MARKER_FILE } from './service/run-marker.mjs';
 
 export const name = 'douyin-browser';
 export const inject = ['tools'];
@@ -168,8 +171,26 @@ export function createNativeLaunchCommand({ getController, lifetimeSignal } = {}
 
 export async function apply(ctx, config = {}) {
   let controllerPromise;
+  let controllerRef = null;
   let watchPromise;
   let disposed = false;
+  // 退出码取证：只在卸载和进程退出时各写一行，用来分清「退出码是会话期间就被置上的」
+  // 还是「关闭过程中才变 1」。见 service/exit-trace.mjs 顶部的说明。
+  const runtimePaths = (() => { try { return resolveRuntimePaths(); } catch { return null; } })();
+  const exitTrace = (() => {
+    try { return installExitTrace({ file: path.join(runtimePaths.stateDir, EXIT_TRACE_FILE) }); }
+    catch { return { write() {} }; }
+  })();
+  // 起点基线：记下插件挂载时的退出码，后面才能判断它是"一开始就非零"还是"中途被置上的"。
+  exitTrace.write({ phase: 'plugin.apply', exitCode: process.exitCode });
+  // 这次启动之前，上一个进程有没有走到收尾？被 Windows 判未响应强杀时不会有 teardown，
+  // 水位就停在死之前那一刻——标记文件是唯一能事后说清这件事的证据。
+  const runMarker = (() => {
+    try { return beginRun({ file: path.join(runtimePaths.stateDir, RUN_MARKER_FILE) }); }
+    catch (error) { return { unclean: false, code: 'MARKER_UNAVAILABLE', message: String(error?.message || error), previous: null }; }
+  })();
+  const uncleanPreviousRun = describeUncleanRun(runMarker);
+  if (uncleanPreviousRun) exitTrace.write({ phase: 'run.previous_unclean', exitCode: process.exitCode, detail: uncleanPreviousRun.message });
   const modelSettings = new NativeModelSettings({ getLlm: () => optionalService(ctx, 'llm') });
   const settingsSessionId = `douyin-settings:${randomUUID()}`;
   const settingsExec = (starting = false) => {
@@ -180,9 +201,9 @@ export async function apply(ctx, config = {}) {
   const getController = () => {
     if (disposed) throw new Error('抖音插件已卸载。');
     // 调度器复用延迟创建的控制器；只有实际观看或已许可回复需要浏览器。
-    controllerPromise ??= import('./core.mjs?v=18')
-      .then(({ BrowserController }) => new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona }))
-      .catch((error) => { controllerPromise = undefined; throw error; });
+    controllerPromise ??= import('./core.mjs?v=24')
+      .then(({ BrowserController }) => (controllerRef = new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona })))
+      .catch((error) => { controllerPromise = undefined; controllerRef = null; throw error; });
     return controllerPromise;
   };
   const {PersonaMemory}=await import('./persona-memory.mjs?v=10');
@@ -192,7 +213,7 @@ export async function apply(ctx, config = {}) {
     return sharedPersona;
   }});
   const getWatch=async(exec,starting)=>{
-    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=18')]).then(async ([controller,{AutonomousWatch}])=>{
+    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=19')]).then(async ([controller,{AutonomousWatch}])=>{
       if(starting) sharedPersona.initialize({importLegacy:false});
       const route=exec.agent?.session?.requestHeader?.()?.config ?? exec.agent?.options ?? {};
       return new AutonomousWatch({controller,videoLimits:controller.limits(),personaMemory:sharedPersona,commentService:await controller.getComments(),reportService:await controller.getReport(),source:'dsh',config:{apiKey:'',baseUrl:'https://api.deepseek.com',model:route.model||'deepseek-flash'},...(starting?{decisionProvider:createNativeWatchDecision({llm:optionalService(ctx,'llm'),attachments:optionalService(ctx,'attachments'),agent:exec.agent})}:{})});
@@ -230,7 +251,7 @@ export async function apply(ctx, config = {}) {
       interactionStates: async () => ({ chat: (await controller.getChatService()).state(), spark: (await controller.getSparkService()).state(), comments: (await controller.getComments()).state() }),
       // F2：评论控件可识别性。动态导入 + 复用同一个 controller，避免为自检另起浏览器或队列。
       // 只读：不导航、不输入、不点击（见 comment-browser.inspectCommentComposerForDiagnostics）。
-      commentComposer: async () => { const { inspectCommentComposerForDiagnostics } = await import('./comment-browser.mjs?v=19'); return inspectCommentComposerForDiagnostics(controller); },
+      commentComposer: async () => { const { inspectCommentComposerForDiagnostics } = await import('./comment-browser.mjs?v=21'); return inspectCommentComposerForDiagnostics(controller); },
     });
   };
   const definitions = createNativeToolDefinitions({ ctx, getController, getWatch, getSpark, getDiagnostics, attachPersona:personaBinding.attach });
@@ -239,16 +260,55 @@ export async function apply(ctx, config = {}) {
   let commandFiber, settingsFiber, cleanupPromise;
   const teardown = () => cleanupPromise ??= (async () => {
     disposed = true;
-    await friendInteractions.close();
-    await watchSchedule.close();
-    launchLifetime.abort(new Error('抖音打开命令已卸载。'));
-    await commandFiber?.dispose();
-    await settingsFiber?.dispose();
-    personaBinding.close();
-    const sharedState=watchPromise?await watchPromise.then(watch=>watch.state()).catch(()=>null):null;
-    if(watchPromise) await watchPromise.then(watch=>watch.close()).catch(()=>{});
-    for (const dispose of disposers.reverse()) dispose?.();
-    if (controllerPromise) await controllerPromise.then((controller) => {if(sharedState?.worker?.alive&&!sharedState.owned&&sharedState.worker.source==='dsh')controller.limitsEnabled=false;return controller.close?.();}).catch(() => {});
+    // 先把此刻的退出码记下来。宿主关闭收尾那句 process.exit() 不带参数，会沿用 process.exitCode，
+    // 而 Electron 外壳把非零退出码一律当「后端异常退出」弹窗。若卸载前就已经是 1，说明这是会话期间
+    // 被置上的、与本次清理无关：证据落进 shutdown-trace.log，然后清掉，别再让外壳误判成崩溃。
+    const stale = staleExitCode(process.exitCode);
+    exitTrace.write({ phase: 'teardown.start', exitCode: process.exitCode, detail: stale === undefined ? '' : `非零退出码 ${stale} 在卸载前已存在` });
+    if (stale !== undefined) {
+      process.exitCode = 0;
+      exitTrace.write({ phase: 'teardown.reset_exit_code', exitCode: 0, detail: `原值 ${stale}` });
+    }
+    // 卸载期间任何入口的中止都只放行、不关专用浏览器（好友互动、自动观看、续火花各有自己的 abort）。
+    // 控制器已经建好就把标记同步置上，下面的 abort 才看不到「关浏览器」这条老路。
+    if (controllerRef) controllerRef.detaching = true;
+    // 整个卸载共用一份预算（默认 3 秒）。宿主退出时 Windows 5 秒就判「未响应」并强杀，
+    // 强杀会让正在写的状态文件停在半截，下次启动报文件损坏。超时只放弃等待，不抛错：
+    // 后续步骤照做，最后把超时清单写 stderr 供事后对时间线。
+    const shutdown = createShutdownBudget();
+    // 收尾绝不抛错：宿主那边 dispose 一旦 reject，退出码会变成 1，
+    // Electron 外壳就把它当「后端异常退出」弹窗，看起来和卡死一样。宁可只打一行日志。
+    try {
+      await shutdown.step('plugin.friends', () => friendInteractions.close(), 600);
+      await shutdown.step('plugin.watch-schedule', () => watchSchedule.close(), 500);
+      // abort 的监听方是同步跑的，谁在里面抛一下就会把这个 await 链带崩，单独兜住。
+      try { launchLifetime.abort(new Error('抖音打开命令已卸载。')); } catch (error) { console.warn('[douyin] 中止打开命令时出错：', error?.message || String(error)); }
+      await shutdown.step('plugin.command', () => commandFiber?.dispose(), 300);
+      await shutdown.step('plugin.settings', () => settingsFiber?.dispose(), 300);
+      try { personaBinding.close(); } catch (error) { console.warn('[douyin] 关闭人格绑定失败：', error?.message || String(error)); }
+      let sharedState = null;
+      if (watchPromise) {
+        const state = await shutdown.step('plugin.watch-state', () => watchPromise.then(watch => watch.state()), 400);
+        sharedState = state.outcome === 'done' ? state.value ?? null : null;
+        await shutdown.step('plugin.watch-close', () => watchPromise.then(watch => watch.close()), 600);
+      }
+      for (const dispose of disposers.reverse()) {
+        try { dispose?.(); } catch (error) { console.warn('[douyin] 注销工具失败：', error?.message || String(error)); }
+      }
+      // keepBrowser：卸载/退出只放开连接，专用 Edge 与页面留给下次启动复用，
+      // 否则每次关 DSH 都陪葬一个浏览器，下次启动的第一次读取必然撞「页面已关闭」。
+      if (controllerPromise) await shutdown.step('plugin.controller', () => controllerPromise.then((controller) => { if (sharedState?.worker?.alive && !sharedState.owned && sharedState.worker.source === 'dsh') controller.limitsEnabled = false; return controller.close?.({ budget: shutdown, keepBrowser: true }); }), 1500);
+    } catch (error) {
+      console.warn('[douyin] 卸载收尾未完成：', error?.message || String(error));
+    } finally {
+      const report = shutdown.report();
+      if (report.timedOut.length) console.warn(formatShutdownReport(report));
+      exitTrace.write({ phase: 'teardown.done', exitCode: process.exitCode, detail: report.timedOut.length ? formatShutdownReport(report) : 'ok' });
+      // 只有全部步骤都在预算内收完才敢写 clean：有步骤被放弃说明水位可能只落了一半，
+      // 下一次启动重扫一轮比假装干净安全。
+      try { finishRun({ file: path.join(runtimePaths.stateDir, RUN_MARKER_FILE), reason: report.timedOut.length ? `teardown-timeout:${report.timedOut.map(item => item.step).join(',')}` : 'teardown', clean: report.timedOut.length === 0 }); }
+      catch { /* 标记写不进去只影响下次是否重扫，不影响本次退出 */ }
+    }
   })();
   try {
     for (const tool of definitions) disposers.push(ctx.tools.register(tool));
@@ -298,7 +358,7 @@ export async function apply(ctx, config = {}) {
     watchSchedule.start();
     void friendInteractions.start();
     ctx.effect?.(() => teardown);
-  } catch (error) { await teardown(); throw error; }
+  } catch (error) { try { await teardown(); } catch { /* 收尾失败不盖住真正的原因。 */ } throw error; }
 }
 
 export default { name, inject, apply };

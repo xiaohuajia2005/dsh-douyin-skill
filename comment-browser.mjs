@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as waitForCommentTick } from 'node:timers/promises';
-import { BrowserController, readPageState } from './core.mjs?v=9';
+import { BrowserController, readPageState } from './core.mjs?v=10';
 import { VideoLimits } from './video-limits.mjs';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { validateCommentText } from './autonomous-comments.mjs';
@@ -18,6 +18,8 @@ export { readCommentSelfIdentity };
 const stop = signal => signal?.throwIfAborted();
 const cleanDraft = value => String(value ?? '').replace(/[\u200B-\u200F\uFEFF]/g, '').trim();
 const EDITORS = ['.comment-input-container [contenteditable="true"]', '.comment-input-container textarea', '.comment-input-inner-container [contenteditable="true"]', '.comment-input-inner-container textarea', '[data-e2e="comment-input"] [contenteditable="true"]', 'textarea[data-e2e="comment-input"]', '[contenteditable="true"][data-e2e="comment-input"]'].map(selector => `${selector}:not([data-e2e="im-dialog"] *):not([data-e2e="danmaku-container"] *)`).join(',');
+// 折叠态下的评论输入区（占位文案"留下你的精彩评论吧"那一块）：点它才展开真实编辑器。
+const COMPOSER = '.comment-input-inner-container:not([data-e2e="im-dialog"] *):not([data-e2e="danmaku-container"] *)';
 const BUTTONS = '[data-e2e="comment-post"],[data-e2e="comment-submit"],[data-e2e="comment-publish"],button,[role="button"],a,div,span';
 const LABELLED_BUTTONS = '[aria-label="发布"],[aria-label="发送"],[aria-label="发表评论"],[aria-label="发布评论"],[title="发布"],[title="发表评论"],[title="发布评论"]';
 const NATIVE_PUBLISH = '.commentInput-right-ct .oWdMk9B9 span.wchsYBpK';
@@ -251,7 +253,7 @@ async function prepareCommentPointer(page, locator, { check, signal, expectedVid
 async function activateCommentEditor(page, expectedVideoId, check, signal) {
   let editors = page.locator(EDITORS).filter({ visible: true });
   if (await editors.count()) return editors;
-  const lazy = page.locator('.comment-input-inner-container:not([data-e2e="im-dialog"] *):not([data-e2e="danmaku-container"] *)').filter({ visible: true });
+  const lazy = page.locator(COMPOSER).filter({ visible: true });
   if (await lazy.count() !== 1 || !await composerScopeValid(lazy, expectedVideoId)) return editors;
   const canActivate = await lazy.evaluate(element => {
     if (element.querySelector('[data-e2e="comment-reply-target"],.PPsJmqBy,img,video,audio,a,button,[role="button"]')) return false;
@@ -275,6 +277,56 @@ async function activateCommentEditor(page, expectedVideoId, check, signal) {
   await check();
   editors = page.locator(EDITORS).filter({ visible: true });
   return editors;
+}
+
+// 评论输入区只在作品详情页（或已展开的评论区）里存在。推荐流的评论区默认折叠，
+// 展开后的浮层盖住画面、且留不下关不掉的输入态（2026-11-29 在专用浏览器实测），
+// 所以没有输入框时统一走一次"按作品直达详情页"，评论始终在详情页完成。
+export function isVideoDetailUrl(rawUrl, expectedVideoId) {
+  if (typeof expectedVideoId !== 'string' || !/^\d{1,64}$/.test(expectedVideoId)) return false;
+  let url; try { url = new URL(String(rawUrl ?? '')); } catch { return false; }
+  if (url.origin !== 'https://www.douyin.com' || url.username || url.password) return false;
+  return /^\/video\/(\d{1,64})\/?$/.exec(url.pathname)?.[1] === expectedVideoId;
+}
+
+// 纯决策，便于测试：已有输入框照旧；已在详情页就只等它挂载；其余情况先直达详情页。
+export function commentComposerPlan({ composerPresent, url, expectedVideoId }) {
+  if (composerPresent) return 'ready';
+  return isVideoDetailUrl(url, expectedVideoId) ? 'wait' : 'navigate';
+}
+
+async function commentComposerPresent(page, expectedVideoId) {
+  const editors = page.locator(EDITORS).filter({ visible: true });
+  if (await editors.count()) return true;
+  const composer = page.locator(COMPOSER).filter({ visible: true });
+  return await composer.count() === 1 && await composerScopeValid(composer, expectedVideoId);
+}
+
+// 把评论输入区"弄出来"：需要时导航一次，并在时限内等到输入区与播放器都就绪。
+// 注入点全部可替换，测试不依赖真实浏览器；默认实现只读页面，唯一的写操作是那一次 navigate。
+export async function ensureCommentComposer(page, expectedVideoId, check, signal, {
+  present = () => commentComposerPresent(page, expectedVideoId),
+  ready = async () => { const state = await page.evaluate(readPageState).catch(() => null); return state?.video?.id === expectedVideoId && state.video.readyState >= 2; },
+  currentUrl = () => page.url(),
+  navigate = url => page.goto(url, { waitUntil: 'domcontentloaded' }),
+  wait = ms => waitForCommentTick(ms, undefined, { signal }),
+  now = Date.now,
+} = {}) {
+  const plan = commentComposerPlan({ composerPresent: await present(), url: currentUrl(), expectedVideoId });
+  if (plan === 'ready') return { opened: true, navigated: false };
+  if (plan === 'navigate') {
+    stop(signal); await check();
+    try { await navigate(`https://www.douyin.com/video/${expectedVideoId}`); }
+    catch (error) { if (signal?.aborted) throw error; return { opened: false, navigated: true, reason: 'navigate-failed' }; }
+  }
+  const deadline = now() + COMMENT_TIMING.composerTimeoutMs;
+  while (true) {
+    stop(signal);
+    if (await present() && await ready()) return { opened: true, navigated: plan === 'navigate' };
+    if (now() >= deadline) break;
+    await wait(COMMENT_TIMING.stateTickMs);
+  }
+  return { opened: false, navigated: plan === 'navigate' };
 }
 
 // 发布控件判定的页内核心（第 5 份内联 visible 已在此合并）。
@@ -497,8 +549,13 @@ export class CommentBrowser {
         };
         const checkPage = async () => { await authorized('monitor'); await this.gate(signal); assertVideo(await page.evaluate(readPageState), expectedVideoId); await checkSelf(); };
         await checkPage();
+        // 推荐流里评论区默认折叠，页面上根本没有输入框：先按作品直达详情页，再激活真实输入框。
+        const composer = await ensureCommentComposer(page, expectedVideoId, checkPage, signal);
+        if (!composer.opened) return { confirmed: false, deliveryUncertain: false, videoId: expectedVideoId, needsUserAction: true, reason: composer.reason === 'navigate-failed' ? '直达作品详情页失败，评论区无法打开，未发布。' : composer.navigated ? '已直达作品详情页，但仍没有可核对的评论输入框，未发布。' : '当前页面没有唯一可核对的评论输入框，需要先打开评论面板或等待适配。' };
+        // 导航过页面就重新核对作品、身份与遮挡，后续判定一律以新页面为准。
+        if (composer.navigated) await checkPage();
         const editors = await activateCommentEditor(page, expectedVideoId, checkPage, signal);
-        if (await editors.count() !== 1) return { confirmed: false, deliveryUncertain: false, videoId: expectedVideoId, needsUserAction: true, reason: '当前页面没有唯一可核对的评论输入框，需要先打开评论面板或等待适配。' };
+        if (await editors.count() !== 1) return { confirmed: false, deliveryUncertain: false, videoId: expectedVideoId, needsUserAction: true, reason: '评论输入框已出现但未能唯一确认，未发布。' };
         const editor = editors;
         const initial = await findCommentSubmit(editor, expectedVideoId);
         let root = initial.root, send = null;

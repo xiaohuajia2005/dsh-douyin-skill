@@ -58,7 +58,7 @@ export const TOOL_DEFINITIONS = [
     },
   },
   { name:'douyin_chat_contacts',description:'读取抖音网页当前个人会话和群聊的身份元数据，不读取其他会话正文；未核实的关注关系保持未知。',parameters:empty() },
-  { name:'douyin_chat_status',description:'读取私信自动回复的许可名单、运行状态、预算和暂停原因。',parameters:empty() },
+  { name:'douyin_chat_status',description:'读取私信自动回复的许可名单、运行状态、预算、暂停原因，以及当天 22 点的问候覆盖审计（greetAudit：谁已问候、谁已回复、谁没联系上及原因）。',parameters:empty() },
   { name:'douyin_chat_start',description:'按已核对的本机许可名单启动私信自动回复，只处理启动后新消息。需要用户明确要求启动，不修改许可名单。',parameters:empty() },
   { name:'douyin_chat_stop',description:'停止正在运行的私信自动回复，取消待生成回复并保留发送核对记录。',parameters:empty() },
   {

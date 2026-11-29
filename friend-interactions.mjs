@@ -186,17 +186,25 @@ export class FriendInteractions {
     await this.autoPrepareJob;
   }
   async configureContacts(input) { return this.withChatPaused(chat => chat.configure(input)); }
+  // 解除暂停不再走 withChatPaused（2026-11-27）：那里要先停整个好友互动、等 worker 退场。
+  // 用户停不掉时这条路直接死掉，误停就永远解不开。现在 resumeContact 自己处理
+  // "本进程持有锁 / 锁在别的进程 / 没人在跑" 三种情形，全程不动别人的会话。
   async resumeContact(id) {
     if (typeof id !== 'string' || !id.trim() || id.length > 500) throw fail('请选择已核对的许可会话。', 400);
     const chat = await this.getChat();
     if (!chat?.state?.()?.policy?.allowlist?.some(item => item.id === id)) throw fail('联系人不在当前许可名单。', 403);
-    return this.withChatPaused(service => service.resumeContact(id));
+    if (typeof chat.resumeContact !== 'function') throw fail('回复服务尚未就绪。', 503);
+    try { const result = chat.resumeContact(id); this.lastError = ''; return result; }
+    catch (error) { this.lastError = explain(error); throw error; }
   }
+  // 标记遗留待处理消息也不再走 withChatPaused（2026-11-27）：用户停不掉服务时，
+  // "先停 60 秒再改"这条路等于走不通。markUnansweredHandled 自己处理三种情形。
   async resolveUnanswered(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail('待处理消息请求无效。', 400);
     const chat = await this.getChat();
-    if (!chat?.state || !chat?.stop) throw fail('回复服务尚未就绪。', 503);
-    return this.withChatPaused(service => service.markUnansweredHandled(input), { reason: 'unanswered-review', resume: 'preserve' });
+    if (!chat?.state || typeof chat.markUnansweredHandled !== 'function') throw fail('回复服务尚未就绪。', 503);
+    try { return chat.markUnansweredHandled(input); }
+    catch (error) { this.lastError = explain(error); throw error; }
   }
   queueAutomaticPrepare(error) {
     if (error?.code !== 'CHAT_PAGE_NOT_OPEN' || this.autoPrepareJob || typeof this.chat?.prepareChat !== 'function' || this.closed) return;
