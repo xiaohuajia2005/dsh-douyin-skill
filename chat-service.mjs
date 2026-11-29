@@ -6,7 +6,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=12';
 import { createMemeWiki } from './meme-wiki.mjs';
 import { loadApiConfig, redact } from './api-agent.mjs';
-import { messageFingerprint, messageContent, messageWatermark, compareMessageWatermark, isOpenBacklogRecord, mapBacklogMessages, backlogOutgoingReadback, validBacklogQualification, qualifyNativeUnanswered } from './chat-message.mjs';
+import { messageFingerprint, messageContent, messageContentEqual, messageWatermark, compareMessageWatermark, isOpenBacklogRecord, mapBacklogMessages, backlogOutgoingReadback, validBacklogQualification, qualifyNativeUnanswered } from './chat-message.mjs';
 import { OutboundCoordinator } from './outbound-send.mjs';
 import { canAuthorizeConversation, hasStableConversationIdentity, isStoredContactAuthorized, matchesAuthorizedContact, upgradeAuthorizedContact } from './contact-authorization.mjs';
 import { groupMessageAddressesFish } from './group-reply-trigger.mjs';
@@ -1732,7 +1732,7 @@ export class ChatService {
           assertConversationSnapshot(contact, latestSnapshot);
           const latest = messagesOf(latestSnapshot);this.rememberReplyQualifications(contact, latest);
           const tRereadEnd = Date.now();
-          if (latest.some((item) => item.sender === 'unknown') || incoming.some((item) => !latest.some((current) => current.id === item.id && current.sender === 'incoming' && messageFingerprint(current)===messageFingerprint(item)))) { mark.pending.phase = 'superseded'; mark.pending.readback = latest.filter((item) => incoming.some((before) => before.id === item.id)).map((item) => ({ id: item.id, sender: item.sender, kind: item.kind, text: item.text })); throw new Error('待回复消息在生成期间被撤回、改动或方向不明，未发送。'); }
+          if (latest.some((item) => item.sender === 'unknown') || incoming.some((item) => !latest.some((current) => current.id === item.id && current.sender === 'incoming' && messageContentEqual(current, item)))) { mark.pending.phase = 'superseded'; mark.pending.readback = latest.filter((item) => incoming.some((before) => before.id === item.id)).map((item) => ({ id: item.id, sender: item.sender, kind: item.kind, text: item.text })); throw new Error('待回复消息在生成期间被撤回、改动或方向不明，未发送。'); }
           if (!compareMessageWatermark(messageWatermark(messages, snapshot), latest, latestSnapshot).matches) {
             this.queueSuperseded(contact, mark, incoming, latest);
             this.persist(); this.log('reply.superseded', { recipientId: contact.id }); continue;

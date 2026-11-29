@@ -17,6 +17,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   messageFingerprint,
+  messageContentEqual,
   isReplyableMessage,
   messageWatermark,
   compareMessageWatermark,
@@ -93,6 +94,28 @@ test('A6 文本变化 → 指纹必须变化', () => {
     messageFingerprint(baseRow({ text: '你好' })),
     messageFingerprint(baseRow({ text: '你好呀' })),
   );
+});
+
+test('A7 普通图片从加载中到已加载 → 指纹变化但不算消息被改动', () => {
+  // 背景：2026-11-29——收到图片后模型已生成回复，回读时图片才加载完成
+  // （resources/imageMd5 从无到有），严格指纹会变化，被误判成“消息被改动”而暂停发送。
+  const pending = baseRow({ media: imageMedia({ imageMd5: undefined, resources: [] }) });
+  const loaded = baseRow({ media: imageMedia({ imageMd5: 'md5-loaded', resources: [{ resourceRef: 'media:abc', label: null }] }) });
+  assert.notEqual(messageFingerprint(pending), messageFingerprint(loaded));
+  assert.equal(messageContentEqual(pending, loaded), true);
+  assert.equal(messageContentEqual(loaded, pending), true);
+});
+
+test('A8 两侧图片都已加载且内容不同 → 仍算改动', () => {
+  const a = baseRow({ media: imageMedia({ imageMd5: 'md5-a', resources: [{ resourceRef: 'media:a', label: null }] }) });
+  const b = baseRow({ media: imageMedia({ imageMd5: 'md5-b', resources: [{ resourceRef: 'media:b', label: null }] }) });
+  assert.equal(messageContentEqual(a, b), false);
+});
+
+test('A9 图片加载态不豁免文本变化', () => {
+  const pending = baseRow({ text: '这个你认得吗', media: imageMedia({ imageMd5: undefined, resources: [] }) });
+  const loaded = baseRow({ text: '这个你认得吗？', media: imageMedia({ imageMd5: 'md5-loaded', resources: [{ resourceRef: 'media:abc', label: null }] }) });
+  assert.equal(messageContentEqual(pending, loaded), false);
 });
 
 // ============================================================
