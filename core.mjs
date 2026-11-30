@@ -155,6 +155,29 @@ function alive(pid) {
 }
 function aborted(signal) { signal?.throwIfAborted(); }
 async function wait(ms, signal) { await delay(ms, undefined, { signal }); }
+// 换片控件点击前要装一次「可信输入守卫」，装之前页面内会再数一遍可见性。
+// 滑片过渡的瞬间两个播放容器并存、或箭头被临时挤出视口，Playwright 数到 1 而页面内数到 0/2
+// 都是正常的 DOM 竞态（2026-11-30 21:31 就是这样把整场观看判成 failed 的），不是选择器失效。
+// 所以这里先短重试等过渡结束；仍不一致就当作「这次没换成」，让上层跳过这一条，
+// 绝不再把页面内的异常抛成整场观看的终态。守卫本身不放宽：始终拒绝盲点。
+export const SWITCH_CONTROL_CHANGED = '换片控件已变化，未安装输入核对。';
+export async function armSwitchInput({ arm, stillUnique = null, signal, attempts = 3, intervalMs = 100, sleep = wait, checkAborted = aborted }) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try { await arm(); return { armed: true, attempts: attempt, reason: null, error: null }; }
+    catch (error) {
+      // 只有「控件数对不上」这一种才是过渡竞态；浏览器没了之类必须原样交回。
+      if (!String(error?.message ?? error ?? '').includes(SWITCH_CONTROL_CHANGED)) return { armed: false, attempts: attempt, reason: 'switch-control-arm-failed', error };
+      lastError = error;
+      checkAborted(signal);
+      if (attempt >= attempts) break;
+      // 箭头已经不是唯一可见控件，说明控件被过渡换掉了，再等也白等。
+      if (stillUnique && !(await stillUnique())) return { armed: false, attempts: attempt, reason: 'switch-control-changed', error };
+      await sleep(intervalMs, signal);
+    }
+  }
+  return { armed: false, attempts, reason: 'switch-control-changed', error: lastError };
+}
 
 const QUEUES = Symbol.for('dafeiyu.browser-operation-queues.v1');
 const localQueues = globalThis[QUEUES] ||= new Map();
@@ -500,7 +523,7 @@ export class BrowserController {
   }
   store() { return this.memory ??= new MemoryStore(resolveRuntimePaths().memoryDbPath); }
   async observeSharedWork(input) {
-    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=11');
+    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=12');
     const release = await lock('chat-shared-video', input.signal, this.controlDirectory);
     try {
       return await observeChatSharedWork({ ...input, videoLimits: this.limits(),
@@ -762,7 +785,7 @@ export class BrowserController {
       if (name==='douyin_recall') return this.store().recall({query:args.query??'',limit:args.limit??10});
       if (name==='douyin_persona_status') return this.getPersonaMemory().snapshot();
       if (name==='douyin_watch_status') {
-        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=11');
+        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=12');
         this.watchStatusReader??=new AutonomousWatch({controller:this,config:{},videoLimits:this.limits(),personaMemory:this.getPersonaMemory(),source:this.source==='dsh'?'dsh':'api',stateDir:this.limits().stateDir});
         return this.watchStatusReader.state();
       }
@@ -979,7 +1002,11 @@ export class BrowserController {
       },box);
     };
     try{
-      await this.page.evaluate(inspectSwitchInput,{currentToken:token,expectedIdentity:beforeIdentity,selector:control?`[data-e2e="video-switch-${direction>0?'next':'prev'}-arrow"]`:null});
+      // 装守卫失败（过渡竞态）只代表这次没换成：返回 changed:false 交给主循环跳过这一条，
+      // 而不是把 page.evaluate 的异常一路抛成整场观看的终态。
+      const switchSelector=control?`[data-e2e="video-switch-${direction>0?'next':'prev'}-arrow"]`:null;
+      const armed=await armSwitchInput({signal,arm:()=>this.page.evaluate(inspectSwitchInput,{currentToken:token,expectedIdentity:beforeIdentity,selector:switchSelector}),stillUnique:switchSelector?async()=>{try{return await arrow.count()===1;}catch{return false;}}:null});
+      if(!armed.armed)return denied(before,armed.reason);
       let stablePoint,previousPoint,geometrySamples=0;
       const deadline=performance.now()+4000;
       while(performance.now()<deadline){

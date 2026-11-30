@@ -23,6 +23,7 @@ const watcher = (overrides = {}) => ({
   assertAllowed() {},
   // 直接用生产实现，不复制一份可能漂移的替身。
   settlePage: AutonomousWatch.prototype.settlePage,
+  executeSwitch: AutonomousWatch.prototype.executeSwitch,
   ...overrides,
 });
 

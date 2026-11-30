@@ -177,6 +177,7 @@ test('L8 直播换片未确认时只输入一次，且错误可被主循环跳�
   let calls = 0;
   const watcher = {
     async execute() { calls++; return { changed: false, state: liveState() }; },
+    executeSwitch: AutonomousWatch.prototype.executeSwitch,
     onEvent() { throw new Error('未确认换片不应记录成功事件'); },
   };
   const error = await AutonomousWatch.prototype.skipLivePreviews.call(watcher, liveState()).then(() => null, reason => reason);
@@ -190,6 +191,7 @@ test('L9 匿名直播确认切到普通作品后返回就绪状态并记录一�
   const events = [];
   const watcher = {
     async execute(name) { assert.equal(name, 'douyin_next'); return { changed: true, state: videoState }; },
+    executeSwitch: AutonomousWatch.prototype.executeSwitch,
     onEvent(event) { events.push(event); },
   };
   const result = await AutonomousWatch.prototype.skipLivePreviews.call(watcher, liveState());

@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.4.37（2026-11-30）
+
+- **修一次「换片守卫撞上 DOM 竞态就把整场自主观看判死」的故障。** 11-30 21:28:52 启动的轮次在 21:31:47 结束，错误是 `page.evaluate: Error: 换片控件已变化，未安装输入核对。`（`core.mjs` 换片守卫），stage=`controller-exception`、`elapsedMs=362`；日志里 `blocked` 四项（`loginRequired`/`verificationRequired`/`privateChatVisible`/`unsupportedPage`）全为 `false`，浏览器宿主 21:28:52 正常启动（pid 9024、端口 9227），排除了登录、验证码、网络与页面被拦。
+  - 成因不是抖音改选择器：点「下一条」前要装一次「可信输入守卫」，装之前页面内会再数一遍可见性。滑片过渡那一瞬两个播放容器并存、箭头被临时挤出视口，于是 Playwright 侧数到 1、页面内 `querySelectorAll(...).filter(visible)` 数到 0/2——两条读数之间隔着一次 DOM 变化，是竞态。
+  - 真正的致命点是错误分级，不是守卫：同文件 `recoverable()` 的约定写明「只有带 recoverable 标记的错误会被主循环吞掉重试」，而 `page.evaluate` 抛出的是普通 `Error`，于是绕过所有重试预算直接判 `failed`。对照：`switchVideo` 返回 `{changed:false}` 时会记一次换片失败并继续，抛异常时却整场终止——同一个故障，返回值与异常走了两条严重度。
+  - `core.mjs` 新增 `armSwitchInput()`：撞上竞态先补 3 次 × 100ms 短重试，每次重试前先核对箭头是否仍是唯一可见控件（已被过渡换掉就立刻放弃，不白等）；3 次都对不上则返回 `{changed:false, reasonCode:'switch-control-changed'}`，改走「这条没换成」，不再把页面内的异常抛出控制器。**守卫本身不放宽**：控件对不上时依旧拒绝盲点，只是不再把拒绝升级成整场终止。
+  - `autonomous-watch.mjs` 新增 `executeSwitch()`：换片（`douyin_next`）在控制器内抛异常时降级为 `recoverable`（`switch-controller-exception`），只作废这一条；带 `watchStatus` 的错误（轮次上限、运行锁、用户停止）与已取消信号照旧上抛。浏览器真的没了这类系统故障也不会被吞掉——紧接着的回读会把原错原样抛出来。主循环、直播跳过、排除词三处换片统一走这个入口。
+  - 历史佐证：状态目录 117 条运行记录里这个错误只出现过 2 次，11-23 那次被吸收为 `acknowledged`（轮次没死），11-30 这次直接 `failed`。所以它是罕见且随机的竞态，不代表插件本身坏了，但每次都足以毁掉一整场观看。
+  - 新增 `tests/switch-control-race.test.mjs` 9 条（重试后成功、3 次失败降级、箭头已变立刻放弃、非竞态异常不重试、取消优先于重试、控制器异常降级为可跳过、上限/锁/停止不降级、三处换片都走统一入口、守卫本身不放宽），并让 `watch-resilience` / `live-preview-switch` 的替身补上 `executeSwitch`，测试 631 → 640。
+  - 缓存戳：`core.mjs?v=10 → 11`（chat-browser / chat-service / comment-browser / video-forward）、`autonomous-watch.mjs?v=11 → 12`（core 两处）、`core.mjs?v=24 → 25` 与 `autonomous-watch.mjs?v=19 → 20`（dsh-plugin）。
+
 ## 1.4.36（2026-11-29）
 
 - **改评论配额与「这条评过了」的判定口径：只有真的点下发布才算一次，也只有点过发布的作品才拦重复。**

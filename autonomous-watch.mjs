@@ -201,6 +201,19 @@ export class AutonomousWatch {
     this.onEvent(redact({ type: 'watch.tool', tool: name, result: output }, [this.config.apiKey]));
     return output;
   }
+  async executeSwitch(name, expectedVideoId) {
+    // 换片是「这条看不下去了」的动作：控制器在点击前就抛异常（过渡瞬间的 DOM 竞态、
+    // 控件一时读不到）只代表这条换不动，不该终止整场观看——2026-11-30 21:31 就是这么
+    // 死了整场：page.evaluate 抛出的是普通 Error，没有 recoverable 标记，于是绕过所有
+    // 重试预算直接判 failed。
+    // 带 watchStatus 的错误（轮次上限、运行锁、用户停止）照旧上抛；浏览器真的没了这类
+    // 系统故障也不会被吞掉——紧接着的回读会把原错原样抛出来。
+    try { return await this.execute(name, {}, { expectedVideoId }); }
+    catch (error) {
+      if (isRecoverable(error) || error?.watchStatus || this.abort?.signal.aborted) throw error;
+      throw recoverable('换片动作在控制器内失败，跳过这一条继续观看。', 'switch-controller-exception');
+    }
+  }
   async readyAfterModel(current) {
     const deadline = this.now() + 4000;
     for (let attempt = 0; ; attempt++) {
@@ -314,7 +327,7 @@ export class AutonomousWatch {
         liveSeen = 0; reopenBudget--;
         continue;
       }
-      current = await this.execute('douyin_next');
+      current = await this.executeSwitch('douyin_next');
       if (current?.changed !== true) throw recoverable('直播预览换片未确认，重试下一条。', 'live-switch-not-confirmed');
       const next = current.state || current;
       if (!isLivePreview(next) && !readyVideo(next)) throw recoverable('跳过直播后没有读到就绪的真实作品。', 'live-switch-not-ready');
@@ -380,7 +393,7 @@ export class AutonomousWatch {
         const title = String(observedState.video?.title || '');
         if (options.exclude.some(word => title.toLocaleLowerCase().includes(word.toLocaleLowerCase()))) {
           // 命中排除词也必须换片确认：换不动就当作「这条没法处理」重试，否则会在同一条上空转。
-          current = await this.execute('douyin_next');
+          current = await this.executeSwitch('douyin_next');
           if (current?.changed !== true) throw recoverable('命中排除词后换片未确认。', 'exclude-switch-not-confirmed');
           continue;
         }
@@ -433,7 +446,7 @@ export class AutonomousWatch {
         let learned = false;
         if (decision.action === 'skip') {
           const switchStartedAt = this.now();
-          current = await this.execute('douyin_next', {}, { expectedVideoId: observedState.video.id });
+          current = await this.executeSwitch('douyin_next', observedState.video.id);
           if (current?.staleObservation || current?.reasonCode === 'observed-video-changed') {
             const latest = current.state;
             if (current.changed !== false || current.staleObservation !== true || current.reasonCode !== 'observed-video-changed' || current.expectedVideoId !== observedState.video.id || !readyVideo(latest) || latest.video.id === observedState.video.id || latest.video.paused !== false) throw recoverable('换片前作品变化的回执无法核对，未继续操作或学习。', 'stale-receipt-mismatch');
