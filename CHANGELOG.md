@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.4.39（2026-11-30）
+
+- **修「回复服务撞上崩溃残留的 starting 锁后，一整天都不会再启动」。** 11-29 22:11 那轮启动被强杀，`state/chat-loop.lock` 留在 `{"pid":44756,"status":"starting"}`，进程早已退出。`ChatService.state()` 只看状态字符串就回 `starting: true`，而 `FriendInteractions.apply()` 用 `active()`（`running || starting || busy || worker.alive`）判断「服务已在运行」，于是每次 tick 都直接 return，**从不调用 `start()`，那把锁也就永远没人清**。11-30 全天 `chat-events.jsonl` 零写入、`chat-watermarks.days` 没有 11-30 的计数，就是这条造成的。
+  - `chat-service.mjs`：新增导出 `chatStarting(pending, worker)`，改成 `pending || (worker.alive && worker.status === 'starting')`。`spark-service` 早就是带 `alive` 的写法，chat 这一处是漏写。
+  - 效果：死锁不再被误判成启动中，`apply()` 会走到 `startChat`，`acquire()` 按既有逻辑 `unlink` 残留锁并建新 runId；活进程的 starting 仍照旧识别，不会起第二个入口。
+  - 新增 `tests/chat-stale-lock.test.mjs` 5 条（死进程 starting 不算启动、活进程 starting 仍算、本实例 `this.starting` 始终算、死进程 running/stopping/starting 一律不算、没有锁文件两项皆假），用真实 `ChatService.prototype.worker()` 配临时锁文件，测试 648 → 653。
+  - 缓存戳：`chat-service.mjs?v=30 → 31`（core）、`core.mjs?v=13 → 14`（chat-browser / chat-service / comment-browser / video-forward）、`core.mjs?v=27 → 28`（dsh-plugin）。
+
 ## 1.4.38（2026-11-30）
 
 - **把「额度/时段用完」从故障里分出来。** 1.4.37 给 `checkVideoLimits()` 加的 `limitBlocked` 只解决了「换片降级别误吞」，但那条错误仍是不带 `watchStatus` 的普通 `Error`，于是整轮还是走到 `status: 'failed'`：设置页把额度用完显示成异常，自检报「最近一次自动启动未完成」，定时任务还会把这一轮 slot 记成失败、本时段不再重试。

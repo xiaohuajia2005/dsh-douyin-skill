@@ -45,6 +45,10 @@ import { composerGuard } from './chat/composer-guard.mjs';
 import { shouldLogCatchUpSkip } from './chat/catchup-notice.mjs';
 
 const basePolicy = () => ({ version: 1, enabled: false, allowlist: [], dailyReplyLimit: null });
+// 「正在启动」必须同时是「进程还活着」。崩溃或强杀留下的 chat-loop.lock 会一直写着
+// status:'starting'，只看状态字符串的话，FriendInteractions 会以为回复服务已经在启动，
+// 于是永远不再调用 start()，那把死锁也就永远没人清理——2026-11-29 22:11 就这样卡了一整天。
+export const chatStarting = (pending, worker) => Boolean(pending || (worker?.alive && worker.status === 'starting'));
 const dayKey = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const load = (file, fallback) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback;
 // 原生表情默认开启；state/chat-emoji-policy.json 写 {"version":1,"enabled":false} 可关闭。
@@ -283,7 +287,7 @@ export class ChatService {
     if (!worker?.owned) { this.policy = validatePolicy(load(this.policyFile, this.policy)); this.watermarks = load(this.watermarkFile, this.watermarks); this.events = recentEvents(this.logFile); }
     const contacts=Object.entries(this.watermarks.contacts).filter(([id])=>this.policy.allowlist.some(item=>item.id===id)).map(([id,mark])=>({id,status:mark.status==='inflight'&&worker?.alive?'inflight':['inflight','delivery-uncertain'].includes(mark.status)?'auto-readback':mark.status,reason:mark.accountActionRequired?mark.reason||'':mark.identityReviewRequired?'会话身份暂未重新核实，正在等待。':autoPendingCount(mark)?backlogContactReason(mark):mark.reason||'',...(mark.identityReviewRequired?{identityReviewRequired:true}:{}),pending:mark.pending||null,unanswered:mark.unanswered||[],lastCheckedAt:mark.lastCheckedAt,recovery:{pendingManualCount:unresolvedManual(mark),requiresUserAction:mark.accountActionRequired===true,autoPendingCount:autoPendingCount(mark),autoRetryCount:autoPendingCount(mark)?mark.autoBacklog?.retryCount||0:0,recoverableCount:mark.recoveryQueue||mark.pending?.restartAllowed?1:0}}));
     const audit = this.lastGreetAudit ?? load(this.greetAuditFile, null);
-    return { running: this.running || Boolean(worker?.alive && worker.status === 'running'), starting: Boolean(this.starting || worker?.status === 'starting'), busy: this.busy || sharedVideos?.running === true, worker, coordination: { protocol: 'guard-v1', guardPresent: fs.existsSync(this.guardFile) }, pollSeconds: this.pollIntervalMs / 1000, fullScanSeconds: this.fullScanIntervalMs / 1000, replyTokens: this.agent.replyTokens ?? 512, policy: this.policy, daily: { date: dayKey(), requests: this.watermarks.days[dayKey()] ?? 0, limit: null, remaining: null },contacts,recovery:{pendingManualCount:contacts.reduce((sum,item)=>sum+item.recovery.pendingManualCount,0),requiresUserAction:contacts.some(item=>item.recovery.requiresUserAction),autoPendingCount:contacts.reduce((sum,item)=>sum+item.recovery.autoPendingCount,0),autoRetryCount:contacts.reduce((sum,item)=>sum+item.recovery.autoRetryCount,0),recoverableCount:contacts.reduce((sum,item)=>sum+item.recovery.recoverableCount,0)}, ...(sharedVideos ? { sharedVideos } : {}), ...(audit ? { greetAudit: { ...audit, text: describeGreetAudit(audit) } } : {}), events: this.events.slice(-30) };
+    return { running: this.running || Boolean(worker?.alive && worker.status === 'running'), starting: chatStarting(this.starting, worker), busy: this.busy || sharedVideos?.running === true, worker, coordination: { protocol: 'guard-v1', guardPresent: fs.existsSync(this.guardFile) }, pollSeconds: this.pollIntervalMs / 1000, fullScanSeconds: this.fullScanIntervalMs / 1000, replyTokens: this.agent.replyTokens ?? 512, policy: this.policy, daily: { date: dayKey(), requests: this.watermarks.days[dayKey()] ?? 0, limit: null, remaining: null },contacts,recovery:{pendingManualCount:contacts.reduce((sum,item)=>sum+item.recovery.pendingManualCount,0),requiresUserAction:contacts.some(item=>item.recovery.requiresUserAction),autoPendingCount:contacts.reduce((sum,item)=>sum+item.recovery.autoPendingCount,0),autoRetryCount:contacts.reduce((sum,item)=>sum+item.recovery.autoRetryCount,0),recoverableCount:contacts.reduce((sum,item)=>sum+item.recovery.recoverableCount,0)}, ...(sharedVideos ? { sharedVideos } : {}), ...(audit ? { greetAudit: { ...audit, text: describeGreetAudit(audit) } } : {}), events: this.events.slice(-30) };
   }
   unanswered() {
     const policy=validatePolicy(load(this.policyFile,this.policy)),watermarks=load(this.watermarkFile,this.watermarks);
@@ -410,7 +414,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=13').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=14').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {
