@@ -201,7 +201,7 @@ export async function apply(ctx, config = {}) {
   const getController = () => {
     if (disposed) throw new Error('抖音插件已卸载。');
     // 调度器复用延迟创建的控制器；只有实际观看或已许可回复需要浏览器。
-    controllerPromise ??= import('./core.mjs?v=25')
+    controllerPromise ??= import('./core.mjs?v=26')
       .then(({ BrowserController }) => (controllerRef = new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona })))
       .catch((error) => { controllerPromise = undefined; controllerRef = null; throw error; });
     return controllerPromise;

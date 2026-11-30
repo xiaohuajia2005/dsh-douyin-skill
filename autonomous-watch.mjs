@@ -206,11 +206,11 @@ export class AutonomousWatch {
     // 控件一时读不到）只代表这条换不动，不该终止整场观看——2026-11-30 21:31 就是这么
     // 死了整场：page.evaluate 抛出的是普通 Error，没有 recoverable 标记，于是绕过所有
     // 重试预算直接判 failed。
-    // 带 watchStatus 的错误（轮次上限、运行锁、用户停止）照旧上抛；浏览器真的没了这类
-    // 系统故障也不会被吞掉——紧接着的回读会把原错原样抛出来。
+    // 带 watchStatus 的错误（轮次上限、运行锁、用户停止）与时段/额度拦截（limitBlocked）
+    // 照旧上抛；浏览器真的没了这类系统故障也不会被吞掉——紧接着的回读会把原错原样抛出来。
     try { return await this.execute(name, {}, { expectedVideoId }); }
     catch (error) {
-      if (isRecoverable(error) || error?.watchStatus || this.abort?.signal.aborted) throw error;
+      if (isRecoverable(error) || error?.watchStatus || error?.limitBlocked || this.abort?.signal.aborted) throw error;
       throw recoverable('换片动作在控制器内失败，跳过这一条继续观看。', 'switch-controller-exception');
     }
   }

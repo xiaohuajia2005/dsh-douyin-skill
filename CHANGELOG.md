@@ -8,8 +8,9 @@
   - `core.mjs` 新增 `armSwitchInput()`：撞上竞态先补 3 次 × 100ms 短重试，每次重试前先核对箭头是否仍是唯一可见控件（已被过渡换掉就立刻放弃，不白等）；3 次都对不上则返回 `{changed:false, reasonCode:'switch-control-changed'}`，改走「这条没换成」，不再把页面内的异常抛出控制器。**守卫本身不放宽**：控件对不上时依旧拒绝盲点，只是不再把拒绝升级成整场终止。
   - `autonomous-watch.mjs` 新增 `executeSwitch()`：换片（`douyin_next`）在控制器内抛异常时降级为 `recoverable`（`switch-controller-exception`），只作废这一条；带 `watchStatus` 的错误（轮次上限、运行锁、用户停止）与已取消信号照旧上抛。浏览器真的没了这类系统故障也不会被吞掉——紧接着的回读会把原错原样抛出来。主循环、直播跳过、排除词三处换片统一走这个入口。
   - 历史佐证：状态目录 117 条运行记录里这个错误只出现过 2 次，11-23 那次被吸收为 `acknowledged`（轮次没死），11-30 这次直接 `failed`。所以它是罕见且随机的竞态，不代表插件本身坏了，但每次都足以毁掉一整场观看。
-  - 新增 `tests/switch-control-race.test.mjs` 9 条（重试后成功、3 次失败降级、箭头已变立刻放弃、非竞态异常不重试、取消优先于重试、控制器异常降级为可跳过、上限/锁/停止不降级、三处换片都走统一入口、守卫本身不放宽），并让 `watch-resilience` / `live-preview-switch` 的替身补上 `executeSwitch`，测试 631 → 640。
-  - 缓存戳：`core.mjs?v=10 → 11`（chat-browser / chat-service / comment-browser / video-forward）、`autonomous-watch.mjs?v=11 → 12`（core 两处）、`core.mjs?v=24 → 25` 与 `autonomous-watch.mjs?v=19 → 20`（dsh-plugin）。
+  - 降级不能降过头：`checkVideoLimits()` 抛的是**不带任何标记的普通 Error**（时段/额度拦截），它会被换片降级误当成「这条换不动」而继续跑、并把真正的原因改写成 `switch-controller-exception`。现在该错误带 `limitBlocked: true`，`executeSwitch()` 见到它就原样上抛，`watch.failed` 里的原因仍是「不在允许的刷视频时间内 / 次数已用完」。
+  - 新增 `tests/switch-control-race.test.mjs` 10 条（重试后成功、3 次失败降级、箭头已变立刻放弃、非竞态异常不重试、取消优先于重试、控制器异常降级为可跳过、上限/锁/停止不降级、三处换片都走统一入口、守卫本身不放宽、额度拦截不被误吞），并让 `watch-resilience` / `live-preview-switch` 的替身补上 `executeSwitch`，测试 631 → 641。
+  - 缓存戳：`core.mjs?v=10 → 12`（chat-browser / chat-service / comment-browser / video-forward）、`autonomous-watch.mjs?v=11 → 12`（core 两处）、`core.mjs?v=24 → 26` 与 `autonomous-watch.mjs?v=19 → 20`（dsh-plugin）。
 
 ## 1.4.36（2026-11-29）
 

@@ -486,7 +486,8 @@ export class BrowserController {
     const decision=this.limits().beforeAction(this.source,name);
     if (!decision.allowed) {
       await this.pauseForLimits();
-      throw new Error(decision.reason || '当前不在允许的刷视频时间内，请在本机设置开始一轮。');
+      // 时段或额度拦截不是「这一条换不动」：打上标记，让换片的降级逻辑原样上抛。
+      throw Object.assign(new Error(decision.reason || '当前不在允许的刷视频时间内，请在本机设置开始一轮。'), { limitBlocked: true });
     }
   }
   pauseForLimits() {
