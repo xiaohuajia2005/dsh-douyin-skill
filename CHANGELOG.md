@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.4.40（2026-11-30）
+
+- **修 1.4.38 那个「把 started 收成 limited」的收尾在真实场景里根本走不到。** 上线后第一次额度用尽就暴露了：`state/watch-state.json` 21:58:59 已变成 `status: "limited"`，而 `state/watch-schedule-runs.json` 里那一轮（21:55:35 启动）仍是 `status: "started"`，文件的 mtime 也停在 21:55:35——三分钟内每个 tick 都没写，说明收尾没执行，面板的 `lastNote` 也就是空的。
+  - 成因是顺序：`perform()` 里 `if (!slot || !time.allowed) return;` 排在收尾逻辑之前。额度用尽的那一刻 `video-limits.state()` 的 `allowed` 立刻变 `false`（`reasonCode: 'daily-requests'`，`watch-budget.days['2026-11-30'] = 30/30`），于是函数在闸门处就返回了，**恰好把这个分支最该处理的场景挡在外面**。时段结束时 `allowed` 同样为 `false`（`outside-window`），所以那条分支实际上是死代码。
+  - 单测为什么没抓到：`tests/scheduled-limited.test.mjs` 的假 `getVideoLimits()` 一律返回 `allowed: true`，只验证了「收尾逻辑本身对不对」，没验证「它到底能不能被走到」。
+  - `scheduled-watch.mjs`：收尾抽成 `settle(slot, watch)`，在 `allowed` 闸门**之前**调用；判定条件从「key 等于当前 slot」放宽为「属于当前 slot 或 `expiresAt` 已过」，避免跨时段遗留的 `started` 永久挂着；仍在跑（`running`/`busy`/`starting`）的记录一律不动。`limited` 仍只写 `reason`、不写 `error`、不清空 `lastError` 的语义不变。
+  - 新增 4 条用例（额度用尽 `allowed=false` 仍要收尾、过期时段的 `started` 也收尾、本轮仍在跑不得收尾、无待收尾记录时不得凭空补一条），并给测试替身加上 `allowed` 参数；用 1.4.39 的代码跑 L8 会失败，确认这条用例确实咬住了缺陷。测试 653 → 657。
+  - 无缓存戳变更：`scheduled-watch.mjs` 只被 `dsh-plugin.mjs` 静态 `import`，随插件加载生效，不参与 `?v=` 戳。
+
 ## 1.4.39（2026-11-30）
 
 - **修「回复服务撞上崩溃残留的 starting 锁后，一整天都不会再启动」。** 11-29 22:11 那轮启动被强杀，`state/chat-loop.lock` 留在 `{"pid":44756,"status":"starting"}`，进程早已退出。`ChatService.state()` 只看状态字符串就回 `starting: true`，而 `FriendInteractions.apply()` 用 `active()`（`running || starting || busy || worker.alive`）判断「服务已在运行」，于是每次 tick 都直接 return，**从不调用 `start()`，那把锁也就永远没人清**。11-30 全天 `chat-events.jsonl` 零写入、`chat-watermarks.days` 没有 11-30 的计数，就是这条造成的。

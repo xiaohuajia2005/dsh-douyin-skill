@@ -33,21 +33,35 @@ export class ScheduledWatch {
   start(){if(!this.timer){this.timer=setInterval(()=>{void this.tick();},this.intervalMs);this.timer.unref?.();void this.tick();}return this;}
   tick(){if(this.closed||this.pending)return this.pending||Promise.resolve(this.state());this.pending=this.perform().catch(error=>{if(error.code!=='SCHEDULE_BUSY'){this.error=explain(error);try{this.control(()=>{const ledger=this.ledger();ledger.lastError=this.error;write(this.ledgerFile,ledger);});}catch{}}}).finally(()=>{this.pending=null;});return this.pending;}
   async perform(){const limits=await this.getVideoLimits();if(!this.policy().enabled){this.abort?.abort(new Error('已关闭允许观看。'));limits.settleWatching?.();return;}
-    const time=limits.state(),slot=scheduledSlot(time.policy,this.now());if(!slot||!time.allowed)return;
+    const time=limits.state(),slot=scheduledSlot(time.policy,this.now());
     const manual=load(path.join(this.stateDir,'watch-manual.lock'),null);
     if(manual){if(!Number.isSafeInteger(manual.pid)||manual.pid<1||typeof manual.token!=='string')throw new Error('手动视频操作锁无法核对，未启动自主观看。');try{process.kill(manual.pid,0);return;}catch(error){if(error.code==='EPERM')return;if(error.code!=='ESRCH')throw error;}}
-    const watch=await this.getWatchState();if(watch?.running||watch?.busy||watch?.pendingRequests>0)return;
+    const watch=await this.getWatchState();
+    // 收尾必须排在 allowed 闸门之前：额度用尽的那一刻 allowed 就变 false，
+    // 先按闸门返回就永远走不到收尾，回执会一直停在 started（面板也就不显示 limited 原因）。
+    if(this.settle(slot,watch))return;
+    if(!slot||!time.allowed)return;
+    if(watch?.running||watch?.busy||watch?.pendingRequests>0)return;
     let operation;this.control(()=>{if(!this.policy().enabled)return;const ledger=this.ledger(),last=ledger.runs.at(-1);
       if(ledger.runs.some(item=>item.key===slot.key&&['failed','limited'].includes(item.status)))return;
       if(last?.key===slot.key&&last.status==='starting')return;
-      // limited 是「按规则结束」而不是故障：单独记状态、只写 reason，不污染 lastError
-      // （自检会拿 lastError 判「最近一次自动启动未完成」，额度用完不该报警）。
-      if(last?.key===slot.key&&last.status==='started'&&['failed','needs_user','limited'].includes(watch?.status)){const limited=watch.status==='limited';last.status=limited?'limited':'failed';last.completedAt=new Date(this.now()).toISOString();if(limited){last.reason=explain(watch.lastError||'本轮已按时段或额度结束。');delete last.error;ledger.lastError='';this.error='';}else{last.error=explain(watch.lastError||'自主观看异常停止，请处理后重新开启允许观看。');ledger.lastError=last.error;this.error=last.error;}write(this.ledgerFile,ledger);return;}
       operation={...slot,id:randomUUID(),source:this.source,pid:process.pid,startedAt:new Date(this.now()).toISOString(),status:'starting'};ledger.runs.push(operation);write(this.ledgerFile,ledger);
     });if(!operation)return;this.abort=new AbortController();
     try{if(!this.policy().enabled)throw new Error('允许观看已关闭');const result=await this.startRound({signal:this.abort.signal});this.finish(operation.id,'started',result?.sessionId||null);this.error='';}
     catch(error){if(error.code==='WATCH_MANUAL_OCCUPIED'){this.finish(operation.id,'occupied',null);return;}if(error?.watchStatus==='limited'){this.finish(operation.id,'limited',null,'',explain(error.message));return;}this.finish(operation.id,'failed',null,explain(error));throw error;}finally{this.abort=null;}
   }
+  // 把停在 started 的回执按本轮真实结局收尾：limited 是「按规则结束」，记状态加 reason，
+  // 不写 error、不污染 lastError（自检会拿 lastError 判「最近一次自动启动未完成」）。
+  // 只收尾属于当前时段、或已过期（expiresAt 已过）的记录，仍在跑或别的时段的记录不动。
+  settle(slot,watch){if(!watch||!['failed','needs_user','limited'].includes(watch.status))return false;let changed=false;
+    this.control(()=>{const ledger=this.ledger(),last=ledger.runs.at(-1);if(!last||last.status!=='started')return;
+      const sameSlot=Boolean(slot)&&last.key===slot.key,expired=Number.isFinite(last.expiresAt)&&this.now()>=last.expiresAt;
+      if(!sameSlot&&!expired)return;
+      const limited=watch.status==='limited';last.status=limited?'limited':'failed';last.completedAt=new Date(this.now()).toISOString();
+      if(limited){last.reason=explain(watch.lastError||'本轮已按时段或额度结束。');delete last.error;ledger.lastError='';this.error='';}
+      else{last.error=explain(watch.lastError||'自主观看异常停止，请处理后重新开启允许观看。');ledger.lastError=last.error;this.error=last.error;}
+      write(this.ledgerFile,ledger);changed=true;});
+    return changed;}
   finish(id,status,sessionId,error='',reason=''){this.control(()=>{const ledger=this.ledger(),entry=ledger.runs.find(item=>item.id===id);if(!entry)throw new Error('自动观看回执丢失');Object.assign(entry,{status,sessionId,completedAt:new Date(this.now()).toISOString(),...(error?{error}:{}),...(reason?{reason}:{})});ledger.lastError=status==='failed'?error:'';write(this.ledgerFile,ledger);});}
   async close(){this.closed=true;clearInterval(this.timer);this.abort?.abort(new Error('自动观看入口已关闭。'));await this.pending;}
 }
