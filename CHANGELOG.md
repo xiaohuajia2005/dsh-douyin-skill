@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.4.38（2026-11-30）
+
+- **把「额度/时段用完」从故障里分出来。** 1.4.37 给 `checkVideoLimits()` 加的 `limitBlocked` 只解决了「换片降级别误吞」，但那条错误仍是不带 `watchStatus` 的普通 `Error`，于是整轮还是走到 `status: 'failed'`：设置页把额度用完显示成异常，自检报「最近一次自动启动未完成」，定时任务还会把这一轮 slot 记成失败、本时段不再重试。
+  - `core.mjs`：拦截时同时补 `watchStatus: 'limited'`（`limitBlocked` 保留），与 `assertAllowed()` 已有的 `limited` 出口保持一致，两条路径不再给出不同的严重度。
+  - `scheduled-watch.mjs`：回执新增 `limited` 状态。观察到 `watch.status === 'limited'` 时把本轮记成 `limited` + `reason`，**不写 `error`、不清空成「异常停止」**；`lastError` 保持为空，另给一个中性字段 `lastNote` 供设置页展示。同一时段已有 `limited` 回执时不再自动重启（额度/时段在这段时间内不会自行恢复）；用户重新保存「允许观看」时把 `limited` 与 `failed` 一并清成 `acknowledged`，改完设置可立即重试。
+  - `startRound()` 直接抛 `limited`（轮次还没起来就撞上额度）同样记为 `limited` 并正常返回，不再上抛成调度错误。
+  - `client.js`：设置页在错误文案之外补一行 `lastNote`，额度结束时显示原因而不是红字告警。
+  - 新增 `tests/scheduled-limited.test.mjs` 7 条（记 limited + reason 且无 error、lastError 为空、同时段不重启、`startRound` 抛 limited 不上抛、真失败仍记 failed、重新保存清成 acknowledged、回执校验接受 limited 但拒绝未知状态、跨日的 limited 原因不再显示），测试 641 → 648。
+  - 缓存戳：`core.mjs?v=12 → 13`（chat-browser / chat-service / comment-browser / video-forward）、`core.mjs?v=26 → 27`（dsh-plugin）。
+
 ## 1.4.37（2026-11-30）
 
 - **修一次「换片守卫撞上 DOM 竞态就把整场自主观看判死」的故障。** 11-30 21:28:52 启动的轮次在 21:31:47 结束，错误是 `page.evaluate: Error: 换片控件已变化，未安装输入核对。`（`core.mjs` 换片守卫），stage=`controller-exception`、`elapsedMs=362`；日志里 `blocked` 四项（`loginRequired`/`verificationRequired`/`privateChatVisible`/`unsupportedPage`）全为 `false`，浏览器宿主 21:28:52 正常启动（pid 9024、端口 9227），排除了登录、验证码、网络与页面被拦。

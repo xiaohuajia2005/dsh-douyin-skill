@@ -486,8 +486,10 @@ export class BrowserController {
     const decision=this.limits().beforeAction(this.source,name);
     if (!decision.allowed) {
       await this.pauseForLimits();
-      // 时段或额度拦截不是「这一条换不动」：打上标记，让换片的降级逻辑原样上抛。
-      throw Object.assign(new Error(decision.reason || '当前不在允许的刷视频时间内，请在本机设置开始一轮。'), { limitBlocked: true });
+      // 时段或额度拦截既不是「这一条换不动」，也不是程序故障：limitBlocked 让换片的降级
+      // 逻辑原样上抛，watchStatus 让整轮以 limited 收尾（界面显示「额度/时段用完」而不是
+      // 「异常停止」，定时任务也不会把这一轮记成失败、再判成需要人工处理）。
+      throw Object.assign(new Error(decision.reason || '当前不在允许的刷视频时间内，请在本机设置开始一轮。'), { limitBlocked: true, watchStatus: 'limited' });
     }
   }
   pauseForLimits() {

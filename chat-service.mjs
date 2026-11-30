@@ -410,7 +410,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=12').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=13').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {

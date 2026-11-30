@@ -123,11 +123,11 @@ test('S9 装守卫失败降级成 changed:false，且页面内守卫本身不放
 // 降级不能降过头：换片里也会跑额度/时段检查（switchVideo → checkVideoLimits），
 // 那条错误是普通 Error，如果没有标记就会被当成「这条换不动」而继续跑，改写真正的原因。
 test('S10 时段或额度拦截不会被换片降级吞掉', async () => {
-  const limited = Object.assign(new Error('当前不在允许的刷视频时间内，请在本机设置开始一轮。'), { limitBlocked: true });
+  const limited = Object.assign(new Error('当前不在允许的刷视频时间内，请在本机设置开始一轮。'), { limitBlocked: true, watchStatus: 'limited' });
   const error = await AutonomousWatch.prototype.executeSwitch
     .call(subject({ async execute() { throw limited; } }), 'douyin_next', '7400000000000000001')
     .then(() => null, reason => reason);
   assert.equal(error, limited, '「时间到了」不能被改写成「这条换不动」');
   assert.equal(isRecoverable(error), false);
-  assert.ok(coreSource.includes('{ limitBlocked: true }'), 'checkVideoLimits 必须打标记，否则降级会误吞额度拦截');
+  assert.ok(coreSource.includes("{ limitBlocked: true, watchStatus: 'limited' }"), 'checkVideoLimits 必须同时打降级豁免与 limited 终态标记，否则额度拦截会被降级或记成 failed');
 });

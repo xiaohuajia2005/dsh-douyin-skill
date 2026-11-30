@@ -4,7 +4,7 @@ import path from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
-import { BrowserController } from './core.mjs?v=12';
+import { BrowserController } from './core.mjs?v=13';
 import { messageFingerprint, messageContent, messageWatermark, compareMessageWatermark } from './chat-message.mjs';
 import { MessageIdentityTracker } from './message-tracker.mjs';
 import { normalizePublicRow } from './evidence/rows.mjs';
