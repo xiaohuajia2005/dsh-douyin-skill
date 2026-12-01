@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=13';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=15';
+import { ownShareNotes } from './share-notes.mjs?v=1';
 import { createVisualCache } from './service/visual-cache.mjs';
 import { createMemeWiki } from './meme-wiki.mjs';
 import { loadApiConfig, redact } from './api-agent.mjs';
@@ -414,7 +415,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=14').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=15').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {
@@ -442,6 +443,15 @@ export class ChatService {
       if(result?.ok!==true || result.backend!=='local-whisper' || result.kind!=='transcription' || typeof result.text!=='string' || !result.text.trim() || result.text.length>16_000 || !intervalValid) throw new Error('语音转写失败或未返回有效文字和有界时长，当前会话已暂停，请本人查看，未猜测内容。');
       return {messageId:message.id,media:{type:'voice',durationSeconds:seconds},frames:[],transcription:{text:result.text.trim(),backend:'local-whisper',interval:{startSeconds:0,durationSeconds:result.interval.durationSeconds}},understandingScope:'single-message-audio-transcription',note:'仅转写这条许可会话中的语音消息，未写入全局视频记忆。'};
     } finally { if(/^voice:[a-f0-9]{64}$/.test(captured?.captureId||'')) await this.browser.releaseVoiceCapture(captured.captureId); }
+  }
+  // 2026-12-01：自己分享出去的卡片要带上「当时为什么分享」的原话，
+  // 否则对方追问那条作品时，回复侧只能承认看到封面。账本读不到就当没有证据，不阻断回复。
+  ownShareNotesFor(recipientId,messages) {
+    try {
+      const file=path.join(this.stateDir,'share-ledger.json');
+      if(!fs.existsSync(file)) return [];
+      return ownShareNotes({ledger:JSON.parse(fs.readFileSync(file,'utf8')),messages,recipientId});
+    } catch { return []; }
   }
   async observeMessage(id,messageId,{signal,includeWork=true,onVideoObservation}={}) {
     if(onVideoObservation!==undefined&&typeof onVideoObservation!=='function')throw new TypeError('分享视频续看须由本机队列提供。');
@@ -1729,7 +1739,7 @@ export class ChatService {
           const outputCatalog = this.outputAssets?.catalog() ?? [];
           const emojiCatalog = nativeEmojiEnabled(this.stateDir) ? chatEmojiCatalog() : [];
           const tModelStart = Date.now();
-          const reply = await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(incoming), signal }); signal.throwIfAborted();
+          const reply = await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), signal }); signal.throwIfAborted();
           const tModelEnd = Date.now();
           // 认不出具体专名时模型会要求临时查一次；把查了什么、有没有查到留成可核对记录。
           if (this.agent.lastWebLookup) this.log('reply.web_lookup', { recipientId: contact.id, ...this.agent.lastWebLookup });

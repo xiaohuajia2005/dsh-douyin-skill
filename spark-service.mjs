@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { allowedWindow, validateVideoPolicy } from './video-limits.mjs';
 import { messageFingerprint } from './chat-message.mjs';
-import { analyzeConversationDay } from './chat-browser.mjs?v=12';
+import { analyzeConversationDay } from './chat-browser.mjs?v=13';
 import { OutboundCoordinator } from './outbound-send.mjs';
 import { SparkAgent } from './spark-agent.mjs?v=9';
 import { loadApiConfig, redact } from './api-agent.mjs';

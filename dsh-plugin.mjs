@@ -6,7 +6,7 @@ import { createNativeWatchDecision } from './native-watch-decision.mjs';
 import { prepareVideoFrames } from './video-storyboard.mjs';
 import { createNativeSparkGreeting } from './native-spark-greeting.mjs?v=10';
 import { bindNativePersonaContext } from './native-persona-context.mjs';
-import { createNativeSettingsRoute } from './native-settings.mjs?v=20';
+import { createNativeSettingsRoute } from './native-settings.mjs?v=21';
 import { NativeModelSettings } from './native-model-settings.mjs?v=10';
 import { bindNativeSettingsRoutes } from './native-settings-transport.mjs?v=18';
 import { randomUUID } from 'node:crypto';
@@ -201,7 +201,7 @@ export async function apply(ctx, config = {}) {
   const getController = () => {
     if (disposed) throw new Error('抖音插件已卸载。');
     // 调度器复用延迟创建的控制器；只有实际观看或已许可回复需要浏览器。
-    controllerPromise ??= import('./core.mjs?v=28')
+    controllerPromise ??= import('./core.mjs?v=29')
       .then(({ BrowserController }) => (controllerRef = new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona })))
       .catch((error) => { controllerPromise = undefined; controllerRef = null; throw error; });
     return controllerPromise;
@@ -251,7 +251,7 @@ export async function apply(ctx, config = {}) {
       interactionStates: async () => ({ chat: (await controller.getChatService()).state(), spark: (await controller.getSparkService()).state(), comments: (await controller.getComments()).state() }),
       // F2：评论控件可识别性。动态导入 + 复用同一个 controller，避免为自检另起浏览器或队列。
       // 只读：不导航、不输入、不点击（见 comment-browser.inspectCommentComposerForDiagnostics）。
-      commentComposer: async () => { const { inspectCommentComposerForDiagnostics } = await import('./comment-browser.mjs?v=21'); return inspectCommentComposerForDiagnostics(controller); },
+      commentComposer: async () => { const { inspectCommentComposerForDiagnostics } = await import('./comment-browser.mjs?v=22'); return inspectCommentComposerForDiagnostics(controller); },
     });
   };
   const definitions = createNativeToolDefinitions({ ctx, getController, getWatch, getSpark, getDiagnostics, attachPersona:personaBinding.attach });
