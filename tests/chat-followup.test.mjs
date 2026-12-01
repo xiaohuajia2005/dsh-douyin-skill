@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { followUpCandidate, followUpGuard, DUD_REPLY_PATTERN } from '../chat/followup.mjs';
 import { ChatAgent } from '../chat-agent.mjs';
+import { sendingPending } from '../chat-service.mjs';
 
 const VIDEO = '7706207811734080777';
 const NOW = Date.parse('2026-12-01T13:20:00.000Z');
@@ -97,4 +98,33 @@ test('F10 真的进到模型提示词里：带 followUp 时出现【补答】，
   });
   await agent2.reply({ messages: [card(), question()], ownShareNotes: [] });
   assert.doesNotMatch(plain, /【补答】/, '普通回复不能带补答指令');
+});
+
+// 12-01 22:44 现场：补答真的走到发送了，但补答路径事先没有 mark.pending，
+// 发送前那次快照赋值里读 pending.recoveryEvidence 直接抛 TypeError，一个字都没发出去，
+// 会话却被记成「发送不明、需人工核对」。以下三条锁住这条路径。
+test('F11 重试次数可热调：失败一次后只有 maxAttempts=2 才允许再补', () => {
+  const mark = { followUp: { messageId: 'msg:dud', attempts: 1, handled: false } };
+  assert.equal(followUpCandidate({ messages: live(), mark, now: NOW, maxAttempts: 1 }), null, '默认只补一次');
+  assert.ok(followUpCandidate({ messages: live(), mark, now: NOW, maxAttempts: 2 }), '放宽到两次后应允许重试');
+});
+
+test('F12 补答没先建 pending 时，发送快照不抛错，记成一条新的发送记录', () => {
+  let snap;
+  assert.doesNotThrow(() => { snap = sendingPending(undefined, '对了那条我看了，圆胖小蓝鲸在冒泡'); });
+  assert.equal(snap.phase, 'sending');
+  assert.equal(snap.text, '对了那条我看了，圆胖小蓝鲸在冒泡');
+  assert.equal(snap.recoveryEvidence, null, '没有旧账就不该凭空造证据');
+  assert.ok(Number.isFinite(Date.parse(snap.at)), '要带可解析的时间戳');
+});
+
+test('F13 有旧待答记录时保留原字段，并把 beforeDispatch 置为 false', () => {
+  const pending = { phase: 'model', incoming: [{ id: 'msg:q' }], recoveryEvidence: { beforeDispatch: true, contact: { id: 'conv:x' } } };
+  const snap = sendingPending(pending, '好');
+  assert.equal(snap.phase, 'sending');
+  assert.deepEqual(snap.incoming, [{ id: 'msg:q' }]);
+  assert.equal(snap.recoveryEvidence.beforeDispatch, false);
+  assert.equal(snap.recoveryEvidence.contact.id, 'conv:x');
+  assert.notEqual(pending.recoveryEvidence, snap.recoveryEvidence, '不能改到原对象');
+  assert.equal(pending.recoveryEvidence.beforeDispatch, true);
 });

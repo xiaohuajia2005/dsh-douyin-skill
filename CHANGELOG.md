@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.4.44（2026-12-01）
+
+- **补答走到发送就崩，一个字没发出去，会话还被记成「需人工核对」。** 重启后 22:44:57 补答确实触发了（`followUpDue` 选回了 21:09 那条），但发送前那次 pending 快照直接抛 `Cannot read properties of undefined (reading 'recoveryEvidence')`，随后 `delivery.uncertain / 未取得发送确认`，皖江哈士奇这条会话卡在 `delivery-uncertain`，补答额度也被记成已用掉一次（`maxAttempts` 默认 1，等于再也没有第二次）。
+  - 根因：`deliverReply()` 假定调用方已经建好 `mark.pending`（普通回复在生成阶段就建了），而补答路径事先没有。`...mark.pending` 对 `undefined` 是合法的，但紧接着 `mark.pending.recoveryEvidence` 不是。
+  - 抽出 `sendingPending(pending, text)` 并导出：没有旧账就显式生成一条只含本次发送的记录（`recoveryEvidence: null`），有旧账则保留原字段并把 `beforeDispatch` 置为 `false`。`deliverReply()` 改用它。
+  - `notSent` 分支回写 `phase='not-sent'` 同样加了 `mark.pending` 存在性判断——补答这类没有账的发送不该在这里再崩一次。
+  - 重试次数改为热调：`state/chat-followup.json` 新增 `maxAttempts`（默认 1），每次轮询现读，发送环节出过一次意外时可以放开到 2，不必改代码重启。
+  - 新增 `tests/chat-followup.test.mjs` 三条（F11 重试次数热调、F12 空 pending 快照不抛错、F13 旧账保留且不改原对象）；测试 684 → 687。缓存戳 `chat-service.mjs?v=34 → 35`，`core.mjs?v=15 → 16`（chat-browser / chat-service / comment-browser / video-forward）、`core.mjs?v=29 → 30`（dsh-plugin）。
+
 ## 1.4.43（2026-12-01）
 
 - **补答：上一条自己回的「只看到封面」，事后要能回来补一句。** 12-01 21:09 皖江哈士奇那一幕结束在「我这边只看到封面，具体没看清诶，你讲下关键那部分」——之后再没有下文。现有补答接不住：`catchUpEligible()` 只认「对方发来、已读未回」的尾消息（`last.sender === 'incoming'`），而这里的尾消息是**自己**那条敷衍回复，于是既不补答、也不会再碰。

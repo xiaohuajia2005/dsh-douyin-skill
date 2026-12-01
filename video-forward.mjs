@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { BrowserController, readPageState } from './core.mjs?v=15';
+import { BrowserController, readPageState } from './core.mjs?v=16';
 import { ChatBrowser } from './chat-browser.mjs?v=13';
 import { hasStableConversationIdentity, isStoredContactAuthorized, matchesAuthorizedContact } from './contact-authorization.mjs';
 import { OutboundCoordinator } from './outbound-send.mjs';

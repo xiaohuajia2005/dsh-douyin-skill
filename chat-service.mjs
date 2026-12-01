@@ -52,6 +52,10 @@ const basePolicy = () => ({ version: 1, enabled: false, allowlist: [], dailyRepl
 // status:'starting'，只看状态字符串的话，FriendInteractions 会以为回复服务已经在启动，
 // 于是永远不再调用 start()，那把死锁也就永远没人清理——2026-11-29 22:11 就这样卡了一整天。
 export const chatStarting = (pending, worker) => Boolean(pending || (worker?.alive && worker.status === 'starting'));
+// 发送那一刻的 pending 快照。补答这类路径事先没有 pending，`...undefined` 本身是合法的，
+// 但原来紧接着直接读 pending.recoveryEvidence，于是在真正点击发送前就抛 TypeError，
+// 会话被记成「发送不明、需人工核对」（12-01 22:44 皖江哈士奇）。这里把「没有账」显式收成一条新记录。
+export const sendingPending = (pending, text) => ({ ...pending, phase: 'sending', text, recoveryEvidence: pending?.recoveryEvidence ? { ...pending.recoveryEvidence, beforeDispatch: false } : null, at: new Date().toISOString() });
 const dayKey = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const load = (file, fallback) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback;
 // 原生表情默认开启；state/chat-emoji-policy.json 写 {"version":1,"enabled":false} 可关闭。
@@ -417,7 +421,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=15').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=16').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {
@@ -1090,7 +1094,7 @@ export class ChatService {
         const authorize=({recipientId,phase}={})=>{if(recipientId!==contact.id||!['prepare','monitor','before-click'].includes(phase))throw new Error('回复发送核对的会话或阶段无效。');return checkAuthorization(phase);};
         authorize.beginDispatch=()=>{const release=acquireFriendInteractionDispatch(this.stateDir);try{checkAuthorization();if(backlog)this.reserveBacklogDispatch(mark);}catch(error){release();throw error;}return release;};
         // 2026-11-22：发送前若输入框还有上次失败留下的草稿，允许清理；被清内容会记进事件，便于核对。
-        checkAuthorization();entered = true; mark.status = 'inflight'; mark.pending = { ...mark.pending,phase:'sending',text:reply.text,recoveryEvidence:mark.pending.recoveryEvidence?{...mark.pending.recoveryEvidence,beforeDispatch:false}:null,at:new Date().toISOString() }; this.persist();
+        checkAuthorization();entered = true; mark.status = 'inflight'; mark.pending = sendingPending(mark.pending, reply.text); this.persist();
         const args = { allowed: true, signal, expectedContact: contact, expectedMessageIds: latest.map(item => item.id), expectedMessageContent: expectedContent, expectedMessageEvidence: { chronology: expectedWatermark.chronology, latestEndVerified: expectedWatermark.latestEndVerified }, authorize, weak: ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind), backgroundOnly: true, clearStaleDraft: true };
         if (!backlog && /^sticker:[a-f0-9]{64}$/.test(reply.stickerId || '') && this.outputAssets && typeof this.browser.sendImageMessage === 'function') {
           try { imageAsset = this.outputAssets.read(reply.stickerId); } catch { this.log('reply.sticker_unavailable', { recipientId: contact.id }); }
@@ -1140,7 +1144,8 @@ export class ChatService {
     if (delivery?.confirmed !== true || typeof delivery.messageId !== 'string' || !delivery.messageId.trim()) {
       const notSent = delivery?.confirmed === false && delivery.deliveryUncertain === false;
       mark.status = notSent ? 'paused' : 'delivery-uncertain'; mark.reason = notSent ? '发送前检查未通过，未点击发送；请核对会话与输入框状态。' : '未取得发送确认，需人工核对；不会自动重发。';
-      if (notSent) {mark.pending.phase = 'not-sent';if(mark.pending.recoveryEvidence)mark.pending.recoveryEvidence.beforeDispatch=true;}
+      // 补答这类没有事先建 pending 的发送，走到这里 pending 可能还是空的：只在有账时才回写。
+      if (notSent && mark.pending) {mark.pending.phase = 'not-sent';if(mark.pending.recoveryEvidence)mark.pending.recoveryEvidence.beforeDispatch=true;}
       this.persist(); this.log(notSent ? 'reply.not_sent' : 'delivery.uncertain', { recipientId: contact.id, failureCode: delivery?.failureCode || null, failureStage: delivery?.failureStage || null, failureDetail: delivery?.failureDetail ? redact(delivery.failureDetail, [this.config?.apiKey]).slice(0, 300) : null, reason: delivery?.reason ? redact(delivery.reason, [this.config?.apiKey]).slice(0, 300) : null }); return delivery;
     }
     mark.status = 'ready'; mark.reason = '';
@@ -1550,8 +1555,10 @@ export class ChatService {
     const cfg = load(path.join(this.stateDir, 'chat-followup.json'), { version: 1, enabled: true, maxAgeMinutes: 60 });
     if (cfg?.enabled === false) return false;
     const maxAgeMs = Math.max(5, Number(cfg?.maxAgeMinutes) || 60) * 60_000;
+    // 重试次数也现读：发送环节出过一次意外（本地异常、没确认），不该逼着改代码才能再补一次。
+    const maxAttempts = Math.max(1, Number(cfg?.maxAttempts) || 1);
     let candidate;
-    try { candidate = followUpCandidate({ messages, mark, maxAgeMs }); } catch { return false; }
+    try { candidate = followUpCandidate({ messages, mark, maxAgeMs, maxAttempts }); } catch { return false; }
     if (!candidate) return false;
     // 有别的东西在途（正在生成或待核对）时不插队，免得抢在正常工作前面发一条。
     if (mark.pending) return false;
