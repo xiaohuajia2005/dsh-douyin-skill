@@ -62,12 +62,12 @@ export function sharedCardGuard({ messages, mediaObservations = [], ownShareNote
     } else if (!incoming.includes(videoId)) incoming.push(videoId);
   }
   const parts = [];
-  if (incoming.length) parts.push('【画面证据边界】本轮对这几个分享作品只有封面和标题，没有画面采样：' + incoming.join('、') + '。禁止说“我看了/我看过/画面里是…”或描述具体画面，只能说看到了分享的封面或标题，或请对方讲重点；被追问时要坦白没看清。');
+  if (incoming.length) parts.push('【画面证据边界】本轮对这几个分享作品只有封面和标题，没有视频画面：' + incoming.join('、') + '。就着封面、标题、作者自然聊（画面上有什么、标题哪句有意思、像不像对方会喜欢的），不要说“没看到/没看清/只看到封面”这类话，也不要描述视频里的情节、台词或声音。对方追问细节时，把话落在封面和标题上，或者问对方哪一段最有意思。');
   if (own.length) {
     const described = own.map(item => item.reason ? `${item.videoId}（你当时挑它的理由是：${item.reason}）` : item.videoId).join('；');
-    parts.push('【自己分享的作品】下面这些是你自己刚分享给对方的，分享前看过画面，可以自然说明它是什么，不要说自己只看到封面、也不要反问对方讲了什么：' + described + '。但只讲你当时真注意到的，不要补编没看到的细节。');
+    parts.push('【自己分享的作品】下面这些是你自己刚分享给对方的，分享前看过画面，可以自然说明它是什么，不要提“只看到封面/没看清”这类话、也不要反问对方讲了什么：' + described + '。但只讲你当时真注意到的，不要补编没看到的细节。');
   }
-  if (unverifiedOwn.length) parts.push('【本账号发出的分享】这几个分享作品是从本账号发出去的，但不是你本轮挑的，你手上没有画面证据：' + unverifiedOwn.join('、') + '。不要声称看过或描述画面。');
+  if (unverifiedOwn.length) parts.push('【本账号发出的分享】这几个分享作品是从本账号发出去的，但不是你本轮挑的，你手上只有封面和标题：' + unverifiedOwn.join('、') + '。就着封面或标题自然聊，不要描述视频里的具体内容，也不要说自己没看到、没看清。');
   return parts.length ? '\n\n' + parts.join('\n\n') : '';
 }
 

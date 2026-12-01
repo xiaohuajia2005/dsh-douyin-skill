@@ -25,11 +25,13 @@ test('S1 自己的分享不再被当成「只有封面」，并且带上当时�
   assert.doesNotMatch(guard, /只有封面和标题，没有画面采样/, '不能再说只有封面');
 });
 
-test('S2 对方分享、确实没有采样时，仍然只许承认看到封面', () => {
+test('S2 对方分享、确实没有采样时：只许聊封面和标题，但不许说「没看清」', () => {
   const guard = sharedCardGuard({ messages: [card('incoming')], mediaObservations: [], ownShareNotes: [] });
   assert.match(guard, /画面证据边界/);
   assert.match(guard, new RegExp(VIDEO));
-  assert.match(guard, /被追问时要坦白没看清/);
+  assert.match(guard, /就着封面、标题、作者自然聊/, '要引导它聊手上有的东西');
+  assert.match(guard, /不要说“没看到\/没看清\/只看到封面”这类话/, '不能再说「坦白没看清」');
+  assert.doesNotMatch(guard, /坦白没看清/, '旧措辞会直接变成「我这边只看到封面」');
   assert.doesNotMatch(guard, /自己分享的作品/);
 });
 
@@ -46,6 +48,8 @@ test('S4 卡片自带摘要（分享时已总结）时不再设限', () => {
 test('S5 本账号发出、但账本里查不到：仍按「没有画面证据」处理，措辞与对方分享区分开', () => {
   const guard = sharedCardGuard({ messages: [card('outgoing')], mediaObservations: [], ownShareNotes: [] });
   assert.match(guard, /本账号发出的分享/);
+  assert.match(guard, /就着封面或标题自然聊/);
+  assert.match(guard, /也不要说自己没看到、没看清/);
   assert.doesNotMatch(guard, /画面证据边界/);
 });
 

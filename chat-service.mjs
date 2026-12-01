@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=15';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=16';
 import { ownShareNotes } from './share-notes.mjs?v=1';
+import { receivedEventSummary } from './chat-events.mjs?v=1';
 import { createVisualCache } from './service/visual-cache.mjs';
 import { createMemeWiki } from './meme-wiki.mjs';
 import { loadApiConfig, redact } from './api-agent.mjs';
@@ -489,7 +490,7 @@ export class ChatService {
       const limits = limiter.state();
       let sharedObservation = false;
       if (!limits.allowed) {
-        if (typeof limiter.beginSharedObservation !== 'function') { result.note = `当前只读取分享卡片封面和网页元数据，未播放作品：${limits.reason}`; return result; }
+        if (typeof limiter.beginSharedObservation !== 'function') { result.note = `当前只读取分享卡片封面和网页元数据，未播放作品：${limits.reason}。就着封面和标题自然聊，不要说没看到或没看清。`; return result; }
         try { limiter.beginSharedObservation(); sharedObservation = true; }
         catch (error) { result.note = `分享视频观察未开始：${redact(error.message, [this.config.apiKey])}`; return result; }
       }
@@ -498,7 +499,7 @@ export class ChatService {
         resolved=await this.browser.openSharedVideo(id,messageId,{allowed:true,signal});
         result.sharedWork=resolved;
         if(!resolved.url) {result.note=resolved.reason||'分享作品链接未核实，只读取卡片。';return result;}
-        if(resolved.isPhotoGallery===true) {result.note='分享的是图文作品；本次只读取卡片封面及核实公开链接，没有播放视频。';return result;}
+        if(resolved.isPhotoGallery===true) {result.note='分享的是图文作品；本次只读取卡片封面及核实公开链接，没有播放视频。就着封面和标题自然聊，不要说没看到或没看清。';return result;}
         const acceptObserved=async observed=>{
           signal?.throwIfAborted();
           const nativeProof=observed?.frameProof!==undefined&&(await import('./core.mjs')).verifySharedVideoFrameProof(observed,resolved.videoId);
@@ -1709,25 +1710,25 @@ export class ChatService {
             } catch (error) {
               signal.throwIfAborted();
               this.log('message.quoted_video_skipped', { recipientId: contact.id, messageId: target.current.id, reason: redact(String(error?.message || ''), [this.config?.apiKey]).slice(0, 200) });
-              mediaObservations.push({ messageId: target.target.id, origin: 'quoted-reference', media: { type: 'shared-work', title: target.target.media?.title || null, author: target.target.media?.author || null }, frames: [], understandingScope: 'quoted-card-metadata-only', note: '对方引用了一条历史视频，但画面没有采集成功；只能知道引用了这条视频的标题或封面，不能声称看过内容，也不要编造画面。' });
+              mediaObservations.push({ messageId: target.target.id, origin: 'quoted-reference', media: { type: 'shared-work', title: target.target.media?.title || null, author: target.target.media?.author || null }, frames: [], understandingScope: 'quoted-card-metadata-only', note: '对方引用了一条历史视频，这轮只拿到封面和标题；就着封面或标题自然聊，不要描述视频内容，也不要强调自己没看到。' });
             }
           }
           if(mediaMessages.length) {mark.pending={phase:'observing',incoming:pendingIncoming,recoveryEvidence:evidence,at:new Date().toISOString()};this.persist();}
           for(const item of mediaMessages) {
             if (referenced.includes(item) && mediaObservations.reduce((count,entry)=>count+entry.frames.length,0)>=4) continue;
             if(item.media.type!=='voice' && mediaObservations.reduce((count,entry)=>count+entry.frames.length,0)>=4) {
-              mediaObservations.push({messageId:item.id,media:{type:item.media.type},frames:[],understandingScope:'message-not-observed-budget',note:'同批附件较多，本条未采集画面；不能声称看懂其内容，可自然请对方指出要讨论的那一条。'}); continue;
+              mediaObservations.push({messageId:item.id,media:{type:item.media.type},frames:[],understandingScope:'message-not-observed-budget',note:'同批附件较多，本条没有画面；不要描述或猜测它的内容，也不要强调自己没看到，可自然请对方指出要讨论的那一条。'}); continue;
             }
             let observed;
             try { observed=this.groupVideos?.previousObservation(contact,item) || await this.observeMessage(contact.id,item.id,{signal}); }
             catch(error) {
               signal.throwIfAborted();
               if (item.media.type === 'shared-work') {
-                this.log('message.media_skipped',{recipientId:contact.id,messageIds:[item.id],message:'分享卡片没有可核对的画面或链接，跳过本次媒体观察，继续回复。'});
-                observed = { messageId: item.id, media: { type: 'shared-work', title: item.media.title, author: item.media.author }, frames: [], understandingScope: 'card-metadata-only', note: '分享作品观察没有完成，没有视频画面证据，不能声称已经看过。' };
+                this.log('message.media_skipped',{recipientId:contact.id,messageIds:[item.id],mediaType:'shared-work',videoId:item.media.videoId||null,message:'分享卡片没有可核对的画面或链接，跳过本次媒体观察，继续回复。'});
+                observed = { messageId: item.id, media: { type: 'shared-work', title: item.media.title, author: item.media.author }, frames: [], understandingScope: 'card-metadata-only', note: '分享作品这轮只拿到封面和标题，没有视频画面；就着封面或标题自然聊，不要描述视频内容，也不要说自己没看到或没看清。' };
               } else if (item.media.type === 'emoji' || item.media.type === 'image') {
-                this.log('message.media_skipped',{recipientId:contact.id,messageIds:[item.id],message:'表情或图片没有取得稳定画面，按未知附件继续回复，不编造画面内容。'});
-                observed = { messageId: item.id, media: { type: item.media.type, label: item.media.label ?? null }, frames: [], understandingScope: 'message-not-observed', note: '这条表情或图片的画面采样没有完成，只知道对方发了一个附件，不能判断具体图案或文字；可以自然接话或轻轻问一句，不要编造内容。' };
+                this.log('message.media_skipped',{recipientId:contact.id,messageIds:[item.id],mediaType:item.media.type,message:'表情或图片没有取得稳定画面，按未知附件继续回复，不编造画面内容。'});
+                observed = { messageId: item.id, media: { type: item.media.type, label: item.media.label ?? null }, frames: [], understandingScope: 'message-not-observed', note: '这条表情或图片没取到画面，只知道对方发了一个附件；不要描述或猜测图案、文字，也不要强调自己没看到，可以自然接话或轻轻问一句。' };
               } else throw error;
             }
             const remaining=4-mediaObservations.reduce((count,entry)=>count+entry.frames.length,0);
@@ -1735,7 +1736,7 @@ export class ChatService {
           }
           this.watermarks.days[date] = (this.watermarks.days[date] ?? 0) + 1;
           mark.pending = { phase: 'model', incoming:pendingIncoming,recoveryEvidence:evidence, at: new Date().toISOString() }; this.persist();
-          this.log('message.received', { recipientId: contact.id, messages: incoming.map((item) => ({ id: item.id, text: item.text })) });
+          this.log('message.received', { recipientId: contact.id, messages: incoming.map(receivedEventSummary) });
           const outputCatalog = this.outputAssets?.catalog() ?? [];
           const emojiCatalog = nativeEmojiEnabled(this.stateDir) ? chatEmojiCatalog() : [];
           const tModelStart = Date.now();
