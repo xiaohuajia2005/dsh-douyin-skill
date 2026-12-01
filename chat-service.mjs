@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=16';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=17';
 import { ownShareNotes } from './share-notes.mjs?v=1';
 import { receivedEventSummary } from './chat-events.mjs?v=1';
+import { followUpCandidate } from './chat/followup.mjs';
 import { createVisualCache } from './service/visual-cache.mjs';
 import { createMemeWiki } from './meme-wiki.mjs';
 import { loadApiConfig, redact } from './api-agent.mjs';
@@ -1540,6 +1541,60 @@ export class ChatService {
     this.log('reply.catch_up', { recipientId: contact.id, messageId: eligible.last.id, attempts: eligible.attempts, ageMinutes: Math.round(eligible.age / 60_000), message: '回读发现已读未回的尾消息，尝试补答。' });
     return { ...eligible.last, eligibleForReply: true, arrivalClassification: 'catch-up' };
   }
+  // 2026-12-01：补答。上一条是自己回的「只看到封面」时，隔一会儿回来补一句。
+  // 与 catch-up 的分工：那条管「对方的尾消息没回」，这条管「我的尾消息回砸了」。
+  // 证据要求不放水：自己分享的用分享账本里的原话；对方分享的必须真采到画面，采不到就放弃，不硬编。
+  async followUpDue(contact, mark, messages, snapshot, signal) {
+    // 配置每次现读：窗口时长和总开关都能在不重启的情况下调整（state/chat-followup.json）。
+    // 默认只在 60 分钟内补——再晚就不像「忽然想起来」，像奇怪的旧话重提。
+    const cfg = load(path.join(this.stateDir, 'chat-followup.json'), { version: 1, enabled: true, maxAgeMinutes: 60 });
+    if (cfg?.enabled === false) return false;
+    const maxAgeMs = Math.max(5, Number(cfg?.maxAgeMinutes) || 60) * 60_000;
+    let candidate;
+    try { candidate = followUpCandidate({ messages, mark, maxAgeMs }); } catch { return false; }
+    if (!candidate) return false;
+    // 有别的东西在途（正在生成或待核对）时不插队，免得抢在正常工作前面发一条。
+    if (mark.pending) return false;
+    const previous = mark.followUp?.messageId === candidate.reply.id ? mark.followUp : null;
+    const attempts = (Number(previous?.attempts) || 0) + 1;
+    mark.followUp = { messageId: candidate.reply.id, videoId: candidate.videoId, attempts, at: new Date().toISOString(), handled: false };
+    this.persist();
+    let observations = [], notes = [];
+    if (candidate.card.sender === 'outgoing') {
+      notes = this.ownShareNotesFor(contact.id, messages).filter(note => note.videoId === candidate.videoId);
+      if (!notes.length) {
+        this.log('reply.followup_skipped', { recipientId: contact.id, messageId: candidate.reply.id, videoId: candidate.videoId, reason: '分享账本里查不到当时那份原话，没有可用证据，不补答。' });
+        return false;
+      }
+    } else {
+      try {
+        const observed = await this.observeMessage(contact.id, candidate.card.id, { signal });
+        if (!Array.isArray(observed?.frames) || !observed.frames.length) throw new Error('没有取到画面');
+        observations = [observed];
+      } catch (error) {
+        signal.throwIfAborted();
+        this.log('reply.followup_skipped', { recipientId: contact.id, messageId: candidate.reply.id, videoId: candidate.videoId, reason: '补采没有取到画面，不补答。', detail: redact(String(error?.message || ''), [this.config?.apiKey]).slice(0, 160) });
+        return false;
+      }
+    }
+    const manual = await this.manualComposerActive(contact, signal);
+    if (manual?.manual) {
+      this.log('reply.followup_skipped', { recipientId: contact.id, messageId: candidate.reply.id, reason: '本人正在这条会话里输入，不插话。', ...manual.detail });
+      return false;
+    }
+    const replyContext = messages.slice(-20);
+    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, signal });
+    signal.throwIfAborted();
+    const delivered = await this.deliverReply(contact, mark, reply, messages, signal, snapshot);
+    if (delivered?.confirmed === true) {
+      mark.followUp = { messageId: candidate.reply.id, videoId: candidate.videoId, attempts, at: new Date().toISOString(), handled: true, replyMessageId: delivered.messageId };
+      this.persist();
+      this.log('reply.followup_sent', { recipientId: contact.id, messageId: candidate.reply.id, videoId: candidate.videoId, replyMessageId: delivered.messageId, text: reply.text });
+      return true;
+    }
+    this.log('reply.followup_failed', { recipientId: contact.id, messageId: candidate.reply.id, reason: delivered?.reason ? redact(String(delivered.reason), [this.config?.apiKey]).slice(0, 200) : '未取得发送确认' });
+    return false;
+  }
   // 只读一次输入框，回答「本人是不是正在写这条会话」。读不到就返回 null（当作没有证据，不改变原有行为）。
   async manualComposerActive(contact, signal) {
     if (typeof this.browser?.readComposerState !== 'function') return null;
@@ -1659,7 +1714,7 @@ export class ChatService {
           if (mark.status === 'ready' && !autoPendingCount(mark)) mark.reason = '';
           this.persist();
           if (oldHistory.length) this.log('message.old_history_skipped', { recipientId: contact.id, messageIds: oldHistory.map((item) => item.id), message: '已知旧窗口或加载的历史行只更新水位，不回复。' });
-          if (!fresh.length) {await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue;}
+          if (!fresh.length) { if (await this.followUpDue(contact, mark, messages, snapshot, signal)) continue; await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue;}
           const supported=isReplyableMessage;
           const unsupported = fresh.filter((item) => item.sender === 'incoming' && !supported(item));
           if (unsupported.length) this.log('message.unsupported', { recipientId: contact.id, messageIds: unsupported.map((item) => item.id), message: '没有可靠消息采集证据的附件、撤回或未知消息已跳过。' });

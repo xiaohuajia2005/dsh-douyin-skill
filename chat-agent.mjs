@@ -7,6 +7,7 @@ import { parseChatOutput, chatEmojiCatalog, stripInternalPayload } from './chat-
 import { buildChatPrompt, buildEmojiGuidance, buildStyleGuide, buildProactiveGuidance, buildProactiveOpening, buildWatchDecisionPrompt, buildMemoryExtractPrompts, buildVideoDescribeSystem, buildVideoMetadataPrefix, buildSimplifySystem, buildSearchGuidance, buildVisualIdentifySystem, buildVisualReplyRule, searchEnabled } from './agent/prompts.mjs?v=3';
 import { VISUAL_LIMITS, parseIdentifyOutput, visualFrameKey, pickCandidateQueries, verifyCandidates, buildVisualDossier } from './agent/visual-dossier.mjs';
 import { createWebLookup, sanitizeSearchQuery, formatLookupEvidence } from './service/web-lookup.mjs';
+import { followUpGuard } from './chat/followup.mjs';
 
 // 模型认不出具体专名时会先只吐这一行；查到资料后带上去重答一轮。
 const SEARCH_MARKER = /\[\[DY_SEARCH:([^\]\r\n]{1,80})\]\]/u;
@@ -315,14 +316,15 @@ export class ChatAgent {
     this.usageLedger?.record({ source: this.source || 'api', kind: 'chat', model: this.config.model, usage: data.usage });
     return String(choice?.message?.content || '');
   }
-  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [], avoidTexts = [], ownShareNotes = [] } = {}) {
-    if (!['reply', 'group-video-observation', 'proactive'].includes(purpose)) throw new Error('聊天模型用途无效。');
+  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [], avoidTexts = [], ownShareNotes = [], followUp = null } = {}) {
+    if (!['reply', 'group-video-observation', 'proactive', 'follow-up'].includes(purpose)) throw new Error('聊天模型用途无效。');
     const observingVideo = purpose === 'group-video-observation', proactive = purpose === 'proactive', usageKind = observingVideo ? 'watch' : 'chat';
     this.lastWebLookup = null;
     this.lastVisualIdentify = null;
     if (observingVideo) { outputCatalog = []; conversation = undefined; }
     if (!this.config.apiKey && !this.replyProvider) throw new Error('未配置 DeepSeek API Key。');
-    if (!Array.isArray(messages) || !messages.length || (!proactive && messages.at(-1)?.sender !== 'incoming')) throw new Error('私信回复需要当前联系人的新收到消息。');
+    // 补答的尾消息是自己那条敷衍回复，所以不能按「最后一条必须是对面发的」来卡。
+    if (!Array.isArray(messages) || !messages.length || (!proactive && !followUp && messages.at(-1)?.sender !== 'incoming')) throw new Error('私信回复需要当前联系人的新收到消息。');
     const catalog = Array.isArray(outputCatalog) ? outputCatalog.slice(0,18).filter(item => /^sticker:[a-f0-9]{64}$/.test(item?.id || '') && typeof item.remark === 'string').map(item => ({ id:item.id,remark:redact(item.remark.slice(0,180),[this.config.apiKey]) })) : [];
     const members = new Map();
     const replyWindow = replyContentWindow(messages, pendingIds);
@@ -352,6 +354,8 @@ export class ChatAgent {
     const hasReference = messages.some(item => item.reference?.text);
     const referenceGuard = hasReference ? '\n\n【引用消息】这轮消息里带 reference 字段的是对方引用（回复）的旧消息，正文才是新说的。先读懂 reference 指的那句话，再结合正文回应；不要把两者混成一句，也不要答非所问。' : '';
     const evidenceGuard = sharedCardGuard({ messages, mediaObservations, ownShareNotes });
+    // 2026-12-01：补答——上一条自己回的「只看到封面」之后，回到同一件事上补一句。
+    const followUpGuardText = followUp && typeof followUp === 'object' ? followUpGuard({ dudText: followUp.dudText, question: followUp.question }) : '';
     // 2026-11-22：对方在上一条回复之后连发多条时，要整体读懂再回，不能只接最后一句。
     // 2026-11-23：问候不能把以前说过的原话一字不改地再发一遍。这里只把“最近发过什么”摆给模型看，
     // 真正的拦截在 chat-service 里做（模型有随机性，光靠提示词挡不住）。
@@ -399,7 +403,7 @@ export class ChatAgent {
       const emojiGuidance = allowedEmoji.length ? buildEmojiGuidance(allowedEmoji) : '';
       const watchContext=observingVideo?{persona:redact(manualPersona.slice(0,6000),[this.config.apiKey]),interests:(snapshot?.interests||[]).filter(i=>['like','dislike'].includes(i.signal)&&i.evidenceCount>0).slice(0,15).map(i=>({topic:String(i.topic).slice(0,100),signal:i.signal})),previousNote:typeof videoWatching?.previousNote==='string'?redact(videoWatching.previousNote.slice(0,1000),[this.config.apiKey]):'',segments:Number.isFinite(videoWatching?.segments)?videoWatching.segments:1,playbackProgressSeconds:Number.isFinite(videoWatching?.playbackProgressSeconds)?videoWatching.playbackProgressSeconds:null,frames:Number.isFinite(videoWatching?.frames)?videoWatching.frames:null,reachedEnd:videoWatching?.reachedEnd===true}:undefined;
       const searchable = Boolean(this.searchProvider) && purpose === 'reply' && !proactive;
-      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + evidenceGuard + pendingGuard+(searchable ? buildSearchGuidance() : '');
+      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + evidenceGuard + followUpGuardText + pendingGuard+(searchable ? buildSearchGuidance() : '');
       const cancelled = new Promise((_, reject) => { abortHandler = () => reject(combined.reason); combined.addEventListener('abort', abortHandler, { once: true }); });
       // 识别遍跑在竞速之前：中途被取消时这个 promise 会先 reject，没人接就会冒未处理拒绝。
       cancelled.catch(() => {});
@@ -421,7 +425,7 @@ export class ChatAgent {
       // 2026-11-29：本轮有图片/表情时，先用窄提示词单独识别一遍，再逐个核实候选专名，
       // 只把"能说哪些名字"的核对结果交给回复模型。主动开口、群视频观察没有"对方刚发的图"，不付这份时间。
       // 任何失败（模型不支持图像、超时、解析不出 JSON）都降级为"没认出来"，回复照常发。
-      const visual = purpose === 'reply' && mediaObservations.some(item => Array.isArray(item?.frames) && item.frames.length)
+      const visual = (purpose === 'reply' || purpose === 'follow-up') && mediaObservations.some(item => Array.isArray(item?.frames) && item.frames.length)
         ? await this.identifyVisual({ mediaObservations, stream, record, signal: combined })
         : null;
       const systemPrompt = basePrompt + (visual ? buildVisualReplyRule(visual) : '');
