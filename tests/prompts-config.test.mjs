@@ -68,6 +68,22 @@ test('W11 非 reply-pending 一律走问候分支；插值含 $& 时按字面插
   assert.ok(expected.includes('「价$&格」'));
 });
 
+// 2026-12-03：stale 模板改了文案（去掉「吃饭没」这类固定角度，要求避开旧事与饮食偏好），
+// 但当时只有 greet / reply-pending 有 fixture，stale 改完一条断言都没有。补在这里：
+// 既锁逐字节原文，也锁住"别把长期记忆当固定开场"这个意图，避免下次只改 fixture 蒙混过去。
+test('[proactive][stale] 重新开口模板 = 冻结原文，且不再拿饮食偏好/旧事当固定话头', () => {
+  const rendered = buildProactiveOpening('stale-greet', SAMPLE_GREET);
+  const empty = buildProactiveOpening('stale-greet', '');
+  assert.equal(rendered, fixture('original-proactive-stale.txt'), '渲染结果与冻结原文不一致');
+  assert.equal(empty, fixture('original-proactive-stale-empty.txt'), '上一条为空时走 emptyLastText，也要与原文一致');
+  assert.notEqual(rendered, buildProactiveOpening('greet', SAMPLE_GREET), 'stale-greet 不能落到问候分支');
+  assert.ok(!rendered.includes('吃饭没'), '「吃饭没」这种固定角度应从 stale 模板移出，否则每天问同一句');
+  assert.ok(rendered.includes('不要拿长期记忆里的旧事或饮食偏好开场'), '缺少「长期记忆不当话头」的约束');
+  assert.ok(rendered.includes('（在吗）'), '上一条原文要按字面插进括号');
+  assert.ok(empty.includes('（对方没有留下文字）'), '空上一条要用模板自带的占位语');
+  assert.ok(rendered.includes('不要提"上次"'), '不许翻旧账这条不能丢');
+});
+
 test('W12 behavior.json v4 字段完整、冻结、占位符唯一', () => {
   const b = behaviorConfig();
   assert.equal(b.version, 4);
