@@ -16,8 +16,10 @@ const SUMMARY_MAX = 600;
 const URL_MAX = 1_000;
 const STDOUT_MAX_BYTES = 3_000_000;
 const STDERR_MAX_BYTES = 4_000;
-const DEFAULT_TIMEOUT_MS = 8_000;
-const DEFAULT_DEADLINE_MS = 12_000;
+// 2026-12-03：实测 modsearch 的 firecrawl 引擎 keyless 全网络请求 8-15s 才回，
+// 原先 8s/12s 会在引擎返回前判超时，导致画面核对永远 found:0（见日志 reply.visual_identified）。
+const DEFAULT_TIMEOUT_MS = 25_000;
+const DEFAULT_DEADLINE_MS = 30_000;
 
 function bound(value, maximum) {
   return [...String(value).replace(/[\u0000-\u001f\u007f]/gu, ' ').replace(/\s+/gu, ' ').trim()]

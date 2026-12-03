@@ -121,5 +121,8 @@ export function buildVisualIdentifySystem() {
 export function buildVisualReplyRule(payload) {
   const rule = behaviorConfig().visual?.replyRule;
   if (typeof rule !== 'string' || !rule.trim()) throw new Error('config/behavior.json 缺少 visual.replyRule');
-  return rule + JSON.stringify(payload);
+  // 2026-12-03：unverified 候选名不再原样交给模型——规则说“不许说”，但把名字放进提示词
+  // 等于告诉模型“有这么个候选”，它仍会照念（实测把贝蒙斯坦说成哥莫拉）。只报数量。
+  const { verified = [], unverified = [], ...rest } = payload || {};
+  return rule + JSON.stringify({ ...rest, verified, unverifiedCount: Array.isArray(unverified) ? unverified.length : 0 });
 }

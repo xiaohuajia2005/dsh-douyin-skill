@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=17';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=18';
 import { ownShareNotes } from './share-notes.mjs?v=1';
 import { receivedEventSummary } from './chat-events.mjs?v=1';
 import { followUpCandidate } from './chat/followup.mjs';

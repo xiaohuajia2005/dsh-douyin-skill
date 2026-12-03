@@ -20,8 +20,8 @@ export const VISUAL_LIMITS = Object.freeze({
   workChars: 40,
   queryChars: 80,
   identifyTokens: 320,
-  identifyMs: 9_000,     // 识别遍超时：超时就当没认出来，不阻断回复
-  searchMs: 7_000,       // 单个候选的检索超时
+  identifyMs: 30_000,    // 识别遍超时：超时就当没认出来，不阻断回复；视觉模型 + 多帧图片 9 秒不够
+  searchMs: 30_000,      // 单个候选的检索超时：modsearch 的 keyless 引擎实测 8-15s，7s 会在返回前 abort 成 found:0
 });
 
 const clean = value => String(value ?? '').replace(/[\u0000-\u001f\u007f]/gu, ' ').replace(/\s+/gu, ' ').trim();
@@ -62,7 +62,8 @@ export function parseIdentifyOutput(text) {
     seen.add(name);
     const confidence = typeof item.confidence === 'number' && Number.isFinite(item.confidence)
       ? Math.min(1, Math.max(0, item.confidence)) : 0.5;
-    candidates.push({ name, work: bound(item.work, VISUAL_LIMITS.workChars), confidence });
+    const evidence = bound(item.evidence, 120);
+    candidates.push({ name, work: bound(item.work, VISUAL_LIMITS.workChars), confidence, ...(evidence ? { evidence } : {}) });
   }
   candidates.sort((left, right) => right.confidence - left.confidence);
   if (!see && !visibleText && !candidates.length) return null;
@@ -85,6 +86,9 @@ export function pickCandidateQueries(dossier, max = VISUAL_LIMITS.maxQueries) {
     if (queries.length >= max) break;
     const name = usableName(candidate?.name);
     if (!name) continue;
+    // 2026-12-03：把握不足的候选不查——查到名字不等于画面就是它，宁可不报也不误报。
+    const confidence = typeof candidate?.confidence === 'number' && Number.isFinite(candidate.confidence) ? candidate.confidence : 0.5;
+    if (confidence < 0.5) continue;
     const work = bound(candidate?.work, VISUAL_LIMITS.workChars);
     const query = bound(work ? `${name} ${work}` : name, VISUAL_LIMITS.queryChars);
     if (!query || seen.has(query)) continue;

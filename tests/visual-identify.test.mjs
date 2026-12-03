@@ -81,6 +81,14 @@ test('V1 查询词最多两条、带作品名、不超过长度上限', () => {
   assert.ok([...long[0]].length <= VISUAL_LIMITS.queryChars);
 });
 
+test('V1 查询词：把握不足（<0.5）的候选不查，避免把眼熟的名字送上网核实', () => {
+  const queries = pickCandidateQueries({ candidates: [
+    { name: '哥莫拉', work: '奥特曼', confidence: 0.3 },
+    { name: '贝蒙斯坦', work: '泰罗奥特曼', confidence: 0.8 },
+  ] });
+  assert.deepEqual(queries, ['贝蒙斯坦 泰罗奥特曼']);
+});
+
 test('V2 核实：名字必须出现在标题或摘录里，只有 summary 不算', () => {
   const dossier = { candidates: [{ name: '昔涟', work: '崩坏：星穹铁道', confidence: 0.9 }, { name: '八重神子', work: '', confidence: 0.4 }] };
   const hits = [
@@ -133,7 +141,8 @@ test('V3 有图但没查实：规则块里 verified 为空，明确禁止点名'
   await agent.reply({ messages: [message('m1')], mediaObservations: [observation('m1')] });
   const replyCall = calls.find(item => item.maxTokens === 512);
   assert.ok(replyCall.system.includes('"verified":[]'));
-  assert.ok(replyCall.system.includes('八重神子'));
+  assert.ok(!replyCall.system.includes('八重神子'), '未核实候选名不交给模型，避免它照念');
+  assert.ok(replyCall.system.includes('"unverifiedCount":1'));
   assert.ok(replyCall.system.includes('一个字都不许说'));
   assert.deepEqual(agent.lastVisualIdentify.verified, []);
   assert.deepEqual(agent.lastVisualIdentify.unverified, ['八重神子']);

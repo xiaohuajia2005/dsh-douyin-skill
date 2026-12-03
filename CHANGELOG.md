@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.4.46（2026-12-03）
+
+- **跨天的话题不再串成“刚发生”。** 回复上下文会带上前几条历史，昨天聊过的吃喝、行程被原样送进今天的对话，模型分不清日期就当成近况接着聊。`chat-agent.mjs` 新增 `messageTimeLabel()`：按消息时间戳给每条上下文加 `[今天 19:51]` / `[12-02 21:14]` 前缀；配套的 `TIME_GUARD` 明确只有「今天」或不带标记的才算刚发生，旧日期的只能当回忆提。
+- **主动开口不再拿长期记忆当固定开场。** 记忆只该用来决定怎么称呼、对方最近在忙什么，不该变成每次问候的话头。`config/behavior.json` 的 `proactive.guidance` 新增「长期记忆不是话头库」一段，`greet` / `stale` 两个模板同步去掉「吃饭没」这类固定角度，并要求避开最近几次用过的话题；`chat-agent` 的「不要复读」也补上「换个说法讲同一件事」同样算复读。
+- **画面核对三处收紧。**（1）`identifyMs` 9s→30s：视觉模型带多帧图片，9 秒不够就整遍作废；（2）`searchMs` 7s→30s、`service/web-lookup.mjs` 的 `timeoutMs/deadlineMs` 8s/12s→25s/30s：modsearch 的 keyless 引擎实测 8–15 秒才返回，原超时会在引擎回来之前 abort，导致画面核对永远 `found:0`；（3）候选把握 <0.5 的不再拿去检索，宁可不报也不误报。
+- **未核实的候选名不再交给模型。** 提示词里写了「unverified 一个字都不许说」，但把名字放进提示词等于告诉模型“有这么个候选”，它照样照念（实测把贝蒙斯坦说成哥莫拉）。`buildVisualReplyRule` 改为只传 `verified` 与 `unverifiedCount`（数量），名字不出现在系统提示词里。
+- 识别提示词补两条：特摄怪兽必须逐一核对头冠/眼部/嘴部结构，同轮廓的相近怪兽不能凭眼熟定人；每个候选必须带 `evidence`（2–3 处具体特征），写不出就不要给。`parseIdentifyOutput` 相应保留 `evidence`（上限 120 字）。
+- 缓存戳 `chat-agent.mjs?v=17 → 18`（chat-service）、`agent/prompts.mjs?v=3 → 4`（chat-agent）。
+
 ## 1.4.45（2026-12-03）
 
 - **新收藏的表情包要能进表情目录。** 此前收藏表情是 `chat-output.mjs` 里写死的 20 多条（`COLLECTED_STICKER_CATALOG`），本人新收藏的东西模型根本不知道，回复里也就用不上。现在补了两个工具：`douyin_chat_emoji_sync` 只读打开私信「收藏」页枚举条目，`douyin_chat_emoji_save` 把看过图后写的备注存进 `state/collected-emoji-catalog.json`。
