@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.4.45（2026-12-03）
+
+- **新收藏的表情包要能进表情目录。** 此前收藏表情是 `chat-output.mjs` 里写死的 20 多条（`COLLECTED_STICKER_CATALOG`），本人新收藏的东西模型根本不知道，回复里也就用不上。现在补了两个工具：`douyin_chat_emoji_sync` 只读打开私信「收藏」页枚举条目，`douyin_chat_emoji_save` 把看过图后写的备注存进 `state/collected-emoji-catalog.json`。
+  - `chat-browser.listCollectedEmojis()`：连开面板的整段都收进 `try/finally`，任何一步抛错都会按 `Escape` 把面板关掉——否则表情面板留在页面上，后续发送会点到面板而不是输入框。
+  - **同步会带图，不再只给地址。** 只回 `src` 的话模型看不到画面，写不出备注，整个功能是空转。现在未入库的条目按顺序取图（每次最多 4 张，单张限 1.5 MB，只接受抖音资源域），随 `frames` 返回并标 `frameIndex`；取图失败只降级成 `imageNote`，不中断整次同步。已入库的 id 通过 `skipIds` 交给浏览器侧跳过，不重复花模型预算。
+  - `chat-service.syncCollectedEmojis()`：`imageId → id` 映射、`saved` 标记、`pending` 计数；还有没取图的条目会给 `nextNote`，提示存完这批再同步一次。
+  - `saveCollectedEmojis()` 返回 `saved/total/skipped`：`skipped` 不为 0 说明有条目 id 不是纯数字被丢了，模型能立刻看见，不会以为存上了。
+  - `emojiCatalog()` 改为先看开关：`chat-emoji-policy.json` 关闭时整份目录为空。原先开关只管内置目录，收藏表情仍会漏进提示词——收藏表情同属原生表情，不该绕过这个开关。
+  - 收藏页读到 0 条时显式报错，不再返回一个空的成功结果（否则分不清「收藏夹是空的」和「解析没命中」）。
+  - `tool-definitions.mjs`：参数校验补 `array` 类型判定；`douyin_chat_emoji_save` 额外校验 1–50 条、id 纯数字、备注非空、只接受 `id`/`remark` 两个字段。
+  - 新增 `tests/chat-emoji-sync.test.mjs` 10 条（`[emoji-sync]` 前缀）：schema、参数校验、合并而非覆盖、无效条目报错、坏文件降级、目录合并与同 id 覆盖、开关关闭、同步映射与取图跳过、`frameIndex`/`nextNote` 透传、浏览器未就绪的报错。测试 688 → 698。
+  - 缓存戳 `core.mjs` 里的 `chat-browser.mjs?v=24 → 25`、`chat-service.mjs?v=36 → 37`。
+
 ## 1.4.44（2026-12-01）
 
 - **补答走到发送就崩，一个字没发出去，会话还被记成「需人工核对」。** 重启后 22:44:57 补答确实触发了（`followUpDue` 选回了 21:09 那条），但发送前那次 pending 快照直接抛 `Cannot read properties of undefined (reading 'recoveryEvidence')`，随后 `delivery.uncertain / 未取得发送确认`，皖江哈士奇这条会话卡在 `delivery-uncertain`，补答额度也被记成已用掉一次（`maxAttempts` 默认 1，等于再也没有第二次）。

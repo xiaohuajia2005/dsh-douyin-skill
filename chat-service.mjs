@@ -637,6 +637,82 @@ export class ChatService {
     return this.state();
   }
 
+  // 2026-12-02：表情目录 = 内置静态目录 + state 里同步下来的收藏表情。
+  // 收藏表情的 remark 由 AI 看完图片后写入，这里只做合并和长度约束。
+  // 开关关掉时整份目录为空：收藏表情同属原生表情，不能绕过这个开关继续发。
+  emojiCatalog() {
+    if (!nativeEmojiEnabled(this.stateDir)) return [];
+    const base = chatEmojiCatalog();
+    const extra = this.readCollectedEmojiCatalog();
+    if (!extra.length) return base;
+    const byId = new Map(base.map(item => [item.id, item]));
+    for (const item of extra) {
+      if (!item || typeof item.id !== 'string') continue;
+      const remark = typeof item.remark === 'string' ? item.remark.trim() : '';
+      if (!remark) continue;
+      byId.set(item.id, { id: item.id, remark: remark.slice(0, 180), kind: 'collected' });
+    }
+    return [...byId.values()];
+  }
+  collectedEmojiCatalogPath() { return path.join(this.stateDir, 'collected-emoji-catalog.json'); }
+  readCollectedEmojiCatalog() {
+    let raw;
+    try { raw = fs.readFileSync(this.collectedEmojiCatalogPath(), 'utf8'); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  }
+  // 只读：打开收藏页把条目列出来，交给 AI 侧看图、写备注。
+  // 已入库的条目不再重复取图，避免每次同步都把模型预算花在老表情上。
+  async syncCollectedEmojis({ signal, maxImages = 4 } = {}) {
+    if (typeof this.browser?.listCollectedEmojis !== 'function') throw new Error('私信浏览器适配未就绪，先启动私信服务。');
+    const known = new Set(this.emojiCatalog().map(item => item.id));
+    const listed = await this.browser.listCollectedEmojis({ signal, skipIds: [...known], maxImages });
+    const rawItems = Array.isArray(listed) ? listed : Array.isArray(listed?.items) ? listed.items : [];
+    const frames = Array.isArray(listed?.frames) ? listed.frames : [];
+    const items = rawItems.map(item => ({
+      id: item?.imageId,
+      name: typeof item?.name === 'string' ? item.name : '',
+      src: typeof item?.src === 'string' ? item.src : null,
+      saved: known.has(item?.imageId),
+      ...(Number.isSafeInteger(item?.frameIndex) ? { frameIndex: item.frameIndex } : {}),
+      ...(typeof item?.imageNote === 'string' && item.imageNote ? { imageNote: item.imageNote } : {}),
+    }));
+    const pending = items.filter(item => item.saved === false).length;
+    return {
+      items,
+      frames,
+      pending,
+      ...(frames.length ? { imageNote: '图片按 items[].frameIndex 从小到大依次给出；remark 只写你在这张图里真看到的内容。' } : {}),
+      ...(pending > frames.length ? { nextNote: `还有 ${pending - frames.length} 个新表情没取图，存完这批再同步一次。` } : {}),
+    };
+  }
+  // 把 AI 识别好的备注合并进 state/collected-emoji-catalog.json。
+  async saveCollectedEmojis(items, { signal } = {}) {
+    signal?.throwIfAborted();
+    if (!Array.isArray(items)) throw new TypeError('items 必须是数组。');
+    const normalized = [];
+    for (const entry of items) {
+      const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+      const remark = typeof entry?.remark === 'string' ? entry.remark.trim() : '';
+      if (!/^\d{6,20}$/.test(id) || remark.length < 2) continue;
+      normalized.push({ id, remark: remark.slice(0, 180) });
+    }
+    if (!normalized.length) throw new TypeError('没有有效的图标备注（id 须为纯数字，remark 至少 2 个字）。');
+    const merged = new Map(this.readCollectedEmojiCatalog().map(item => [item.id, item]));
+    for (const item of normalized) merged.set(item.id, item);
+    const next = [...merged.values()];
+    const temporary = `${this.collectedEmojiCatalogPath()}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { flag: 'wx' });
+      fs.renameSync(temporary, this.collectedEmojiCatalogPath());
+    } finally { try { fs.unlinkSync(temporary); } catch { /* 已改名或未生成 */ } }
+    // 被丢掉的条目要报出来：id 不是纯数字时模型以为存上了，实际没有，下一次同步还会再来。
+    return { saved: normalized.length, total: next.length, skipped: items.length - normalized.length };
+  }
+
   async start({ schedule = true, signal } = {}) {
     signal?.throwIfAborted();
     if (this.running) return this.state();
@@ -1800,7 +1876,7 @@ export class ChatService {
           mark.pending = { phase: 'model', incoming:pendingIncoming,recoveryEvidence:evidence, at: new Date().toISOString() }; this.persist();
           this.log('message.received', { recipientId: contact.id, messages: incoming.map(receivedEventSummary) });
           const outputCatalog = this.outputAssets?.catalog() ?? [];
-          const emojiCatalog = nativeEmojiEnabled(this.stateDir) ? chatEmojiCatalog() : [];
+          const emojiCatalog = nativeEmojiEnabled(this.stateDir) ? this.emojiCatalog() : [];
           const tModelStart = Date.now();
           const reply = await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), signal }); signal.throwIfAborted();
           const tModelEnd = Date.now();

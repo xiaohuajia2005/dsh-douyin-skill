@@ -2061,6 +2061,100 @@ export class ChatBrowser {
       }
     }, { signal, launch: !backgroundOnly, create: !backgroundOnly });
   }
+  // 2026-12-02：只读枚举「收藏」页的表情条目，供插件把新收藏同步进表情目录。
+  // 只打开面板再关掉，不点选、不发送；面板没开或没有收藏页时直接报错。
+  // 2026-12-03：只给图片地址，模型看不到画面就写不出备注。这里把还没入库的条目按顺序
+  // 抓成最多 4 张图随结果返回（模型一轮最多看四张），抓不到只降级标注，不中断整次同步。
+  async listCollectedEmojis({ signal, skipIds = [], maxImages = 4 } = {}) {
+    if (!Number.isSafeInteger(maxImages) || maxImages < 0 || maxImages > 8) throw new RangeError('收藏表情取图上限须为 0 到 8 的整数。');
+    const skip = new Set((Array.isArray(skipIds) ? skipIds : []).filter(id => typeof id === 'string' && id));
+    const items = await this.withPage(async page => {
+      const dialog = page.locator('[data-e2e="im-dialog"]');
+      if (await dialog.count() !== 1) throw new Error('请先在抖音私信页打开任意会话，再同步收藏表情。');
+      const modal = page.locator('#pc-im-popup-container .semi-modal-wrap');
+      const panelVisible = async () => {
+        if (!await modal.count()) return false;
+        const first = modal.first();
+        return await first.isVisible().catch(() => false);
+      };
+      const emojiButton = page.locator('[data-e2e="im-dialog"] [data-e2e="msg-input"] svg.messageMsgInputiconAction');
+      if (await emojiButton.count() !== 1) throw new Error('没有唯一的表情按钮，先打开一个私信会话。');
+      // 面板一旦打开就在 finally 里关掉：中途任何一步抛错都不能把表情面板留在页面上，
+      // 否则后续发送会点到面板而不是输入框。
+      try {
+        if (!await panelVisible()) {
+          await emojiButton.click({ timeout: 3000, force: true });
+          for (let attempt = 0; attempt < 30 && !await panelVisible(); attempt += 1) await page.waitForTimeout(100);
+        }
+        if (!await panelVisible()) throw new Error('表情面板没有打开。');
+        const tabs = page.locator('#pc-im-popup-container .emojiEmojisModalTabsubTab');
+        if (await tabs.count() <= 2) throw new Error('表情面板没有收藏页。');
+        await tabs.nth(2).click({ timeout: 3000, force: true });
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          if (await page.locator('#pc-im-popup-container [data-apm-action="EmojiItem"]').count()) break;
+          await page.waitForTimeout(100);
+        }
+        await page.waitForTimeout(600);
+        return await page.evaluate(() => {
+          const own = (object, key) => object && typeof object === 'object' ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
+          const seen = new Set(), out = [];
+          for (const element of document.querySelectorAll('#pc-im-popup-container [data-apm-action="EmojiItem"]')) {
+            const box = element.closest('[data-popupid]') || element;
+            const rect = box.getBoundingClientRect();
+            if (rect.width < 2 || rect.height < 2) continue;
+            const img = element.querySelector('img') || box.querySelector('img');
+            let imageId = null, name = null;
+            const keys = Object.getOwnPropertyNames(box).filter(key => key.startsWith('__reactFiber$'));
+            let fiber = keys.length === 1 ? own(box, keys[0]) : null;
+            for (let depth = 0; fiber && depth < 12; depth += 1, fiber = own(fiber, 'return')) {
+              const props = own(fiber, 'memoizedProps');
+              if (!props || typeof props !== 'object') continue;
+              if (imageId === null && typeof props.imageId === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(props.imageId)) imageId = props.imageId;
+              if (name === null && typeof props.display_name === 'string' && props.display_name) name = props.display_name;
+              if (imageId !== null && name !== null) break;
+            }
+            if (imageId === null || seen.has(imageId)) continue;
+            const src = img ? (img.currentSrc || img.src || null) : null;
+            seen.add(imageId);
+            out.push({ imageId, name: name || '', src });
+          }
+          return out;
+        });
+      } finally {
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+    }, { signal });
+    if (!items.length) throw new Error('收藏页里没有读到表情，先确认收藏夹里有内容。');
+    const frames = [], out = [];
+    for (const item of items) {
+      const entry = { ...item };
+      if (skip.has(entry.imageId)) { out.push(entry); continue; }
+      if (frames.length >= maxImages) {
+        entry.imageNote = `本轮没取图（每次最多 ${maxImages} 张），存完再同步一次可继续。`;
+        out.push(entry); continue;
+      }
+      let bytes;
+      try {
+        if (typeof entry.src !== 'string' || !entry.src) throw new Error('这一项没有图片地址。');
+        const url = new URL(entry.src);
+        if (url.protocol !== 'https:' || !/(^|\.)(douyinpic\.com|byteimg\.com|douyin\.com)$/.test(url.hostname)) throw new Error('图片地址不属于抖音资源域。');
+        const timeout = AbortSignal.timeout(10_000);
+        const response = await fetch(url.href, { redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+        if (!response.ok) throw new Error(`图片下载失败（HTTP ${response.status}）。`);
+        bytes = Buffer.from(await response.arrayBuffer());
+        if (bytes.length > 1_500_000) throw new Error('图片超过 1.5 MB，没有取图。');
+      } catch (error) {
+        entry.imageNote = `没取到图片：${error?.message || '未知原因'}`;
+        out.push(entry); continue;
+      }
+      const type = imageFileType(bytes);
+      entry.frameIndex = frames.length;
+      frames.push({ mimeType: type.mimeType, data: bytes.toString('base64') });
+      out.push(entry);
+    }
+    return { items: out, frames };
+  }
+
   async close({ budget, keepBrowser = false } = {}) {
     const results = await Promise.allSettled([...this.incomingCleanup].map(cleanup => cleanup()));
     results.push(...await Promise.allSettled([...this.voiceCaptures.keys()].map(id => this.releaseVoiceCapture(id))));

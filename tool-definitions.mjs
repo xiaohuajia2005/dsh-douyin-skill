@@ -84,7 +84,8 @@ export const TOOL_DEFINITIONS = [
   {name:'douyin_report_status',description:'只读共享视频日报目录与已有报告摘要，不开始观看或调用模型。',parameters:empty()},
   {name:'douyin_report_generate',description:'按已留存的实际视频观察与行为证据生成今日Markdown日报，不增加浏览或模型请求，不读取人格正文、私信或QQ。',parameters:empty()},
   {name:'douyin_diagnostics',description:'运行本机自检，返回错误码、处理步骤、真实静默窗口状态及可修复动作。设置页通信失败时也可使用。不启动观看、模型或发送。报告不含密钥、人格、联系人正文。',parameters:empty()},
-  {name:'douyin_diagnostics_repair',description:'按最近五分钟内本入口自检报告执行一个已列出的修复动作，再次自检。仅可重新应用用户已开启的静默设置；不改许可、时段、Key、记忆或发送记录，不启动服务。修复不成功时停止，不循环重试。',parameters:{type:'object',properties:{reportId:{type:'string',minLength:36,maxLength:36},action:{type:'string',enum:['reapply_silent']}},required:['reportId','action'],additionalProperties:false}},
+  {name:'douyin_chat_emoji_sync',description:'读取抖音私信「收藏」表情页，列出每个收藏表情的 id、名称和是否已入库。未入库的条目会按 items[].frameIndex 顺序附上图片（每次最多四张），看图后写好备注再用 douyin_chat_emoji_save 存；还有没取图的条目会提示再同步一次。只读不发送，需要先在本机打开一个私信会话。',parameters:empty()},
+  {name:'douyin_chat_emoji_save',description:'把已看过的收藏表情备注写入插件表情目录，之后大肥鱼可以在回复里用 [[DY_EMOJI:id]] 使用。备注建议写成「画面内容：适用场景」。返回 saved/total/skipped，skipped 不为 0 说明有条目 id 不是纯数字、没存上。',parameters:{type:'object',properties:{items:{type:'array',minItems:1,maxItems:50,items:{type:'object',properties:{id:{type:'string',minLength:6,maxLength:20},remark:{type:'string',minLength:2,maxLength:180}},required:['id','remark'],additionalProperties:false}}},required:['items'],additionalProperties:false}},
 ];
 
 // 注册前和执行前均使用同一份定义；只接受目录中声明的简单参数。
@@ -97,7 +98,8 @@ export function validateToolArguments(definition, args) {
   for (const [key, value] of Object.entries(args)) {
     const field = schema.properties[key];
     if (!field) throw new TypeError(`不支持的参数：${key}`);
-    if (field.type === 'integer' ? !Number.isSafeInteger(value) : typeof value !== field.type) throw new TypeError(`参数 ${key} 类型错误。`);
+    const typeOk = field.type === 'integer' ? Number.isSafeInteger(value) : field.type === 'array' ? Array.isArray(value) : typeof value === field.type;
+    if (!typeOk) throw new TypeError(`参数 ${key} 类型错误。`);
     if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError(`参数 ${key} 必须是有限数值。`);
     if (typeof value === 'string' && field.maxLength !== undefined && [...value].length > field.maxLength) throw new RangeError(`参数 ${key} 最多 ${field.maxLength} 字。`);
   }
@@ -111,6 +113,9 @@ export function validateToolArguments(definition, args) {
   if(definition.name==='douyin_video_zoom'&&(!/^[a-f0-9-]{36}$/.test(args.sampleId)||!/^\d{1,64}$/.test(args.videoId)||args.cell<1||args.cell>16))throw new TypeError('须使用本入口返回的采样编号、作品ID和1至16格编号。');
   if (definition.name === 'douyin_interest_record' && (!args.evidenceId.trim() || !args.topic.trim() || !args.reflection.trim() || !['like','dislike','neutral'].includes(args.signal))) throw new TypeError('兴趣更新需要真实证据、主题、有效倾向与简短理由。');
   if(definition.name==='douyin_chat_observe' && !/^msg:[a-f0-9]{64}$/.test(args.messageId)) throw new TypeError('需要已读取的精确消息ID。');
+  if(definition.name==='douyin_chat_emoji_save' && (!Array.isArray(args.items) || !args.items.length || args.items.length > 50)) throw new TypeError('表情备注须为 1 到 50 条数组。');
+  if(definition.name==='douyin_chat_emoji_save' && args.items.some(item => !item || typeof item !== 'object' || typeof item.id !== 'string' || !/^\d{6,20}$/.test(item.id) || typeof item.remark !== 'string' || !item.remark.trim())) throw new TypeError('每条备注需要纯数字 id 和非空 remark。');
+  if(definition.name==='douyin_chat_emoji_save' && args.items.some(item => Object.keys(item).some(key => !['id','remark'].includes(key)))) throw new TypeError('每条备注只接受 id 和 remark。');
   if(definition.name==='douyin_forward_video' && args.url!==undefined && !/^https:\/\/(?:www\.)?douyin\.com\/video\/\d+\/?(?:\?[^#]*)?(?:#.*)?$/.test(args.url)) throw new TypeError('转发链接必须是抖音公开video链接。');
   if (definition.name === 'douyin_open_video') {
     if (args.index === undefined && args.url === undefined) throw new TypeError('打开作品需要 index 或 url。');
