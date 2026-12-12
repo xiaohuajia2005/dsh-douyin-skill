@@ -229,7 +229,8 @@ function writeDigestIndex(root) {
     for (const month of fs.readdirSync(yearDirectory).filter(name => /^\d{2}$/.test(name)).sort().reverse()) {
       for (const file of fs.readdirSync(path.join(yearDirectory, month)).filter(name => /^\d{2}\.md$/.test(name)).sort().reverse()) {
         const day = `${year}-${month}-${file.slice(0, 2)}`;
-        entries.push({ day, relative: ['digest', year, month, file].join('/') });
+        // index.md 就放在 digest/ 下，链接是相对它的；再带一层 digest/ 会点成 digest/digest/...
+        entries.push({ day, relative: [year, month, file].join('/') });
       }
     }
   }

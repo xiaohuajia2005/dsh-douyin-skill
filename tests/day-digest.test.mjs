@@ -228,7 +228,7 @@ test('D16 知识库首页生成日报索引，按日期倒序', () => {
   writeDayDigest({ root, day: '2026-12-12', data: { finalized: true, contacts: [] } });
   const index = fs.readFileSync(path.join(root, 'digest', 'index.md'), 'utf8');
   assert.match(index, /# 私信日报索引/);
-  assert.match(index, /\[2026-12-12\]\(digest\/2026\/12\/12.md\)/);
+  assert.match(index, /\[2026-12-12\]\(2026\/12\/12\.md\)/, '链接相对 index.md 本身，不能再带一层 digest/');
   assert.ok(index.indexOf('2026-12-12') < index.indexOf('2026-12-10'), '最新的日期要排在前面');
 });
 
