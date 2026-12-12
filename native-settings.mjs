@@ -2,7 +2,7 @@ import { interactionStatus } from './interaction-status.mjs';
 import { SETTINGS_SECTIONS } from './settings-sections.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
-import { UsageLedger } from './usage-ledger.mjs?v=1';
+import { UsageLedger } from './usage-ledger.mjs?v=2';
 import { WatchOptions } from './watch-options.mjs';
 import { DiagnosticsService } from './diagnostics.mjs?v=19';
 import { resolveRuntimePaths } from './runtime-paths.mjs';

@@ -11,7 +11,7 @@ import { PublicCommentAgent } from './public-comment-agent.mjs?v=10';
 import { DailyReport } from './daily-report.mjs?v=9';
 
 import { WatchOptions } from './watch-options.mjs';
-import { UsageLedger } from './usage-ledger.mjs?v=1';
+import { UsageLedger } from './usage-ledger.mjs?v=2';
 
 export const WATCH_LIMITS = Object.freeze({
   sampleSeconds: 3,
