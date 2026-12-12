@@ -165,10 +165,11 @@ export function renderDigestMarkdown(digest) {
   const contacts = Array.isArray(digest?.contacts) ? digest.contacts : [];
   const totalIn = contacts.reduce((sum, item) => sum + (Number(item.incoming) || 0), 0);
   const totalOut = contacts.reduce((sum, item) => sum + (Number(item.outgoing) || 0), 0);
+  const pending = contacts.filter(item => item.pending === true).length;
   const lines = [
     `# 抖音私信日报 · ${digest?.day || ''}`,
     '',
-    `> 共 ${contacts.length} 个会话，收到 ${totalIn} 条，回复 ${totalOut} 条。生成于 ${(digest?.generatedAt || '').replace('T', ' ').slice(0, 16)}${digest?.degraded ? '（模型不可用，仅保留末尾几句）' : ''}。`,
+    `> 共 ${contacts.length} 个会话，收到 ${totalIn} 条，回复 ${totalOut} 条。生成于 ${(digest?.generatedAt || '').replace('T', ' ').slice(0, 16)}${digest?.degraded ? '（模型不可用，仅保留末尾几句）' : ''}${pending ? `（还有 ${pending} 个会话排队，下一轮补齐）` : ''}。`,
   ];
   for (const contact of contacts) {
     lines.push('', `## ${contact.name || contact.key}`, '', `收到 ${contact.incoming || 0} 条 / 回复 ${contact.outgoing || 0} 条`, '');
@@ -177,6 +178,7 @@ export function renderDigestMarkdown(digest) {
     if (contact.promises?.length) lines.push(`- 约定：${contact.promises.join('；')}`);
     if (contact.followups?.length) lines.push(`- 待跟进：${contact.followups.join('；')}`);
     if (contact.summary) lines.push('', contact.summary);
+    else if (contact.pending) lines.push('', '（本轮额度用完，下一轮补齐）');
   }
   if (!contacts.length) lines.push('', '今天没有可整理的对话。');
   return `${lines.join('\n')}\n`;
@@ -209,6 +211,7 @@ export function writeDayDigest({ root, day, data, now = Date.now() } = {}) {
       followups: cleanList(contact.followups, 4, 60),
       summary: sanitizeDigestText(contact.summary, 220),
       degraded: contact.degraded === true,
+      pending: contact.pending === true,
     })),
   };
   writeAtomic(paths.json, `${JSON.stringify(digest, null, 2)}\n`);

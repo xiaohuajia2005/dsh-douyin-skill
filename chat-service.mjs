@@ -1370,7 +1370,8 @@ export class ChatService {
       const name = this.memory?.state?.contacts?.[item.id]?.name || item.titles[0] || item.id.slice(0, 12);
       const cached = done.get(item.id);
       if (cached && cached.summary) { contacts.push({ ...cached, name, incoming: item.incoming, outgoing: item.outgoing }); continue; }
-      if (generated >= budget) { missing += 1; contacts.push({ key: item.id, name, incoming: item.incoming, outgoing: item.outgoing, summary: '', degraded: true }); continue; }
+      // 预算不够不是失败，是排队：标 pending 让下一轮接着补，别跟模型失败混成一个标记。
+      if (generated >= budget) { missing += 1; contacts.push({ key: item.id, name, incoming: item.incoming, outgoing: item.outgoing, summary: '', pending: true }); continue; }
       generated += 1;
       try {
         const result = await this.agent.summarizeDay({ name, day, lines: item.lines, signal });

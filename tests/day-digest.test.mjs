@@ -204,6 +204,13 @@ test('D14 每次最多生成两个会话，剩下留到下一轮并保持未定�
     assert.equal(calls, 2, '一次只该调两次模型');
     assert.equal(first.contacts.length, 3);
     assert.equal(first.finalized, false, '还有会话没生成，不能算定稿');
+    // 额度用完只是排队，不是模型失败：标成 degraded 会让知识库里看起来像日报坏了。
+    const queued = first.contacts.find(item => !item.summary);
+    assert.equal(queued.pending, true, '排队的会话要标 pending');
+    assert.equal(queued.degraded, false, '排队不能算降级');
+    const markdown = fs.readFileSync(digestPaths(root, day).markdown, 'utf8');
+    assert.match(markdown, /本轮额度用完，下一轮补齐/, '知识库不能只剩一个空标题');
+    assert.match(markdown, /还有 1 个会话排队/, '顶部要说明还有几个没生成');
     const second = await svc.buildDayDigest({ day, budget: 2 });
     assert.equal(calls, 3, '第二次只补还没生成的第三个会话');
     assert.equal(second.finalized, true, '补全最后一个会话后应定稿');
