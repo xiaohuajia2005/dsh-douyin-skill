@@ -25,6 +25,7 @@ import { createShutdownBudget } from './service/shutdown-budget.mjs';
 import { shutdownAbortError, markBrowserGone, isRecoverableStart } from './service/browser-session.mjs';
 import { recentOutgoingTexts, repeatedTexts, repeatSkipStep, repeatGaveUp } from './service/proactive-repeat.mjs';
 import { greetEligibility, buildGreetMessages, describeGreetSkip } from './service/proactive-context.mjs';
+import { digestRoot, digestDay, readTailLines, collectDayTranscript, normalizeDigestReply, writeDayDigest, readDayDigest, recentDigestLines } from './service/day-digest.mjs?v=1';
 import { greetAuditDue, buildGreetAudit, describeGreetAudit, GREET_AUDIT_FILE } from './service/greet-audit.mjs';
 import { localDay, localStamp } from './service/event-time.mjs';
 import { takeRescanRequest, restoreRescanRequest, recordRescan } from './service/run-marker.mjs';
@@ -1338,15 +1339,76 @@ export class ChatService {
         if (typeof record?.summary === 'string') summary = record.summary.trim().slice(0, 400);
         if (typeof record?.name === 'string' && record.name.trim()) owner = `以下记忆只属于和「${record.name.trim()}」的往来，不要把别的好友的事混进来`;
       } catch { /* 摘要读不到就只给事实 */ }
+      // 昨天/前天的日报：这是回答「昨天聊了啥」的唯一来源，短期窗口根本到不了昨天。
+      const digest = this.digestContextFor(contactId);
       const snapshot = this.agent?.personaMemory?.snapshot?.();
       const interests = (snapshot?.interests || []).filter(item => item.signal === 'like').slice(0, 5).map(item => String(item.topic || '').slice(0, 40)).filter(Boolean);
       return [
         owner,
+        digest,
         summary ? '和这个人之前的对话概要（较早的内容，可以接着聊，不要逐字复述）：' + summary : '',
         context,
         interests.length ? '最近常看/喜欢：' + interests.join('、') : '',
-      ].filter(Boolean).join('\n').slice(0, 1200);
+      ].filter(Boolean).join('\n').slice(0, 1600);
     } catch { return ''; }
+  }
+  // 日报落在知识库（DOUYIN_WIKI_ROOT 或 ~/.dsh/douyin-wiki）的 digest/YYYY/MM/ 下，人可以直接打开看。
+  digestContextFor(contactId) {
+    try { return recentDigestLines({ root: digestRoot(), days: 2, contactId }); }
+    catch { return ''; }
+  }
+  // 一天一份，按会话拆；每次最多生成 budget 个会话的水，剩下的留给下一轮，避免一口气把模型通道占满。
+  async buildDayDigest({ day, finalized = true, budget = 2, signal } = {}) {
+    const root = digestRoot();
+    const previous = readDayDigest({ root, day });
+    const done = new Map((previous?.contacts || []).map(item => [item.key, item]));
+    const transcripts = collectDayTranscript(readTailLines(this.logFile), { day });
+    if (!transcripts.length) return null;
+    const contacts = [];
+    let generated = 0, missing = 0, degraded = false;
+    for (const item of transcripts) {
+      const name = this.memory?.state?.contacts?.[item.id]?.name || item.titles[0] || item.id.slice(0, 12);
+      const cached = done.get(item.id);
+      if (cached && cached.summary) { contacts.push({ ...cached, name, incoming: item.incoming, outgoing: item.outgoing }); continue; }
+      if (generated >= budget) { missing += 1; contacts.push({ key: item.id, name, incoming: item.incoming, outgoing: item.outgoing, summary: '', degraded: true }); continue; }
+      generated += 1;
+      try {
+        const result = await this.agent.summarizeDay({ name, day, lines: item.lines, signal });
+        contacts.push({ key: item.id, name, incoming: item.incoming, outgoing: item.outgoing, ...normalizeDigestReply(result, item.lines), degraded: result?.degraded === true });
+        // 日报也是一次模型响应，跟回复/观看一样记进账本，否则日报的成本在用量里看不见。
+        if (result?.usage) this.agent?.usageLedger?.record?.({ source: this.agent.source || 'api', kind: 'task', model: this.agent.config?.model || '', usage: result.usage });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        degraded = true;
+        contacts.push({ key: item.id, name, incoming: item.incoming, outgoing: item.outgoing, ...normalizeDigestReply(null, item.lines, { degraded: true }) });
+        this.log('digest.failed', { recipientId: item.id, day, message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 200) });
+      }
+    }
+    const digest = writeDayDigest({ root, day, data: { finalized: finalized && missing === 0 && !degraded, degraded, contacts } });
+    this.log('digest.written', { day, contacts: contacts.length, generated, missing, degraded, finalized: finalized && missing === 0 && !degraded });
+    return digest;
+  }
+  // 昨天终稿 + 今天 22:00 后的草稿；十天检查一次太慢，这里每 10 分钟看一次，命中才动。
+  async maybeBuildDayDigest(signal) {
+    const now = Date.now();
+    if (now - (this.lastDigestCheckAt || 0) < 10 * 60_000) return;
+    this.lastDigestCheckAt = now;
+    if (this.digestBuilding) return;
+    const root = digestRoot();
+    const targets = [];
+    const yesterday = digestDay(now - 86_400_000);
+    const previous = readDayDigest({ root, day: yesterday });
+    if (!previous || previous.finalized !== true) targets.push({ day: yesterday, finalized: true });
+    const today = digestDay(now);
+    const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', hour12: false }).format(new Date(now)));
+    if (hour >= 22 && !readDayDigest({ root, day: today })) targets.push({ day: today, finalized: false });
+    if (!targets.length) return;
+    this.digestBuilding = true;
+    try {
+      for (const target of targets) { signal?.throwIfAborted(); await this.buildDayDigest({ ...target, signal }); }
+    } catch (error) {
+      if (!signal?.aborted) this.log('digest.skipped', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 200) });
+    } finally { this.digestBuilding = false; }
   }
   async runMemoryBackfill(signal) {
     if (this.memorySettings.enabled !== true) return;
@@ -1796,6 +1858,8 @@ export class ChatService {
     try {
       // 安全暂停到期的会话在这里解除；暂停中的直接不读，别占走每轮只有两个的读取名额。
       this.safety.clearExpired();
+      // 日报是后台活：不 await，别让这轮的两三次模型调用堵住回复。内部自带 10 分钟节流和并发锁。
+      void this.maybeBuildDayDigest(signal).catch(() => {});
       const prioritized = [...this.policy.allowlist].sort((left, right) => Number(this.incomingPriority.has(right.id)) - Number(this.incomingPriority.has(left.id))).filter(item => !this.safety.pausedUntil(item.id));
       const dueBacklog=new Set(prioritized.filter(contact=>this.autoDue(this.watermarks.contacts[contact.id])).map(contact=>contact.id));
       let toRead = new Set(prioritized.map(contact => contact.id));

@@ -7,6 +7,7 @@ import { parseChatOutput, chatEmojiCatalog, stripInternalPayload } from './chat-
 import { buildChatPrompt, buildEmojiGuidance, buildStyleGuide, buildProactiveGuidance, buildProactiveOpening, buildWatchDecisionPrompt, buildMemoryExtractPrompts, buildVideoDescribeSystem, buildVideoMetadataPrefix, buildSimplifySystem, buildSearchGuidance, buildVisualIdentifySystem, buildVisualReplyRule, searchEnabled } from './agent/prompts.mjs?v=4';
 import { VISUAL_LIMITS, parseIdentifyOutput, visualFrameKey, pickCandidateQueries, verifyCandidates, buildVisualDossier } from './agent/visual-dossier.mjs';
 import { createWebLookup, sanitizeSearchQuery, formatLookupEvidence } from './service/web-lookup.mjs?v=1';
+import { buildDayDigestPrompts, normalizeDigestReply } from './service/day-digest.mjs?v=1';
 import { followUpGuard } from './chat/followup.mjs';
 
 // 模型认不出具体专名时会先只吐这一行；查到资料后带上去重答一轮。
@@ -315,6 +316,32 @@ export class ChatAgent {
       facts: sanitize(data?.facts, kind => ['preference', 'event', 'promise', 'fact'].includes(kind) ? kind : 'fact', 3),
       self: sanitize(data?.self, kind => kind === 'preference' ? 'preference' : 'trait', 1).map(item => ({ text: item.text, kind: item.kind })),
     };
+  }
+  // 2026-12-12：把一天里跟某个人的往来压成日报。复用记忆整理那条通道（宿主 replyProvider 优先），
+  // 失败交给上层写降级日报，不在这里吞掉，方便日志区分「模型不可用」和「JSON 不合法」。
+  async summarizeDay({ name, day, lines, signal } = {}) {
+    if (!Array.isArray(lines) || !lines.length) throw new Error('没有可整理的当天对话。');
+    if (!this.config.apiKey && !this.replyProvider) throw new Error('未配置模型通道。');
+    const { system, user } = buildDayDigestPrompts({ name, day, lines });
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let result;
+    if (this.replyProvider) result = await this.replyProvider({ system, messages: [{ role: 'user', content: user }], signal: combined, maxTokens: 360 });
+    else {
+      const response = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
+        method: 'POST', redirect: 'error', signal: combined,
+        headers: { authorization: `Bearer ${this.config.apiKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: this.config.model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], thinking: { type: 'disabled' }, stream: false, max_tokens: 360 }),
+      });
+      if (!response.ok) throw new Error(`日报整理请求失败（HTTP ${response.status}）。`);
+      const data = await response.json(), choice = data?.choices?.[0];
+      if (choice?.message?.tool_calls?.length || choice?.finish_reason !== 'stop') throw new Error('日报整理响应未完整结束。');
+      result = { text: choice?.message?.content, usage: data.usage };
+    }
+    const raw = String(result?.text || '').trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { throw new Error('日报整理结果不是有效JSON。'); }
+    return { ...normalizeDigestReply(parsed, lines), usage: result?.usage ?? null };
   }
   async describeSharedVideo({ observation, signal } = {}) {
     if (!observation || !observation.sharedWork?.videoId || !Array.isArray(observation.frames) || !observation.frames.length) throw new Error('没有可描述的视频画面。');
