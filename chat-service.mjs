@@ -464,6 +464,53 @@ export class ChatService {
       return ownShareNotes({ledger:JSON.parse(fs.readFileSync(file,'utf8')),messages,recipientId});
     } catch { return []; }
   }
+  // 同一个作品 24 小时内只读一次：摘要描述的是同一份画面，重读不产生新信息，只烧 token。
+  // 12-12 现场：7684896061131405172 在 19:24 和 20:08 被完整读了两遍，白烧一次配额和一次摘要调用。
+  videoSummaryFile() { return path.join(this.stateDir, 'video-summary-index.json'); }
+  reuseVideoSummary(videoId) {
+    const id = String(videoId || '');
+    if (!/^\d{6,25}$/.test(id)) return null;
+    let index;
+    try { index = load(this.videoSummaryFile(), null); } catch { return null; }
+    if (index?.version !== 1 || !index.works || typeof index.works !== 'object') return null;
+    const entry = index.works[id];
+    if (!entry || typeof entry.summary !== 'string' || !entry.summary) return null;
+    const at = Date.parse(entry.at), now = Date.now();
+    if (!Number.isFinite(at) || now - at > 24 * 3600_000 || at - now > 60_000) return null;
+    return entry;
+  }
+  rememberVideoSummary(shared, summary) {
+    const id = String(shared?.videoId || '');
+    if (!/^\d{6,25}$/.test(id) || typeof summary !== 'string' || !summary.trim()) return;
+    const now = Date.now();
+    let index = null;
+    try { index = load(this.videoSummaryFile(), null); } catch { index = null; }
+    const works = index?.version === 1 && index.works && typeof index.works === 'object' ? index.works : {};
+    // 顺手清过期项，避免文件随时间无限增长。
+    for (const key of Object.keys(works)) {
+      const at = Date.parse(works[key]?.at);
+      if (!Number.isFinite(at) || now - at > 24 * 3600_000) delete works[key];
+    }
+    works[id] = {
+      summary: summary.trim().slice(0, 600),
+      title: typeof shared?.title === 'string' ? shared.title.slice(0, 400) : null,
+      author: typeof shared?.author === 'string' ? shared.author.slice(0, 120) : null,
+      at: new Date(now).toISOString(),
+    };
+    try { save(this.videoSummaryFile(), { version: 1, works }); } catch { /* 索引写不进去不影响本轮回复，只是下次还会重读。 */ }
+  }
+  // 摘要写回消息与上下文，供本轮和后续轮次复用。
+  applyVideoSummary(observation, text, mark, incoming) {
+    const message = incoming.find(item => item.id === observation.messageId);
+    if (!message || !text) return false;
+    message.media = message.media || {};
+    message.media.summary = text;
+    observation.summary = text;
+    const at = mark.context.findIndex(item => item.id === message.id);
+    if (at >= 0) mark.context[at] = message; else mark.context = [...mark.context, message].slice(-30);
+    this.persist();
+    return true;
+  }
   async observeMessage(id,messageId,{signal,includeWork=true,onVideoObservation}={}) {
     if(onVideoObservation!==undefined&&typeof onVideoObservation!=='function')throw new TypeError('分享视频续看须由本机队列提供。');
     const snapshot=await this.readConversation(id,{signal});
@@ -1936,15 +1983,15 @@ export class ChatService {
           for (const observation of mediaObservations) {
             if (!observation.sharedWork?.videoId || !Array.isArray(observation.frames) || !observation.frames.length || observation.summary) continue;
             try {
+              const reused = this.reuseVideoSummary(observation.sharedWork.videoId);
+              if (reused) {
+                this.applyVideoSummary(observation, reused.summary, mark, incoming);
+                this.log('video.summary_reused', { recipientId: contact.id, messageId: observation.messageId, videoId: observation.sharedWork.videoId });
+                continue;
+              }
               const described = await this.agent.describeSharedVideo({ observation, signal });
-              const message = incoming.find(item => item.id === observation.messageId);
-              if (message && described?.text) {
-                message.media = message.media || {};
-                message.media.summary = described.text;
-                observation.summary = described.text;
-                const index = mark.context.findIndex(item => item.id === message.id);
-                if (index >= 0) mark.context[index] = message; else mark.context = [...mark.context, message].slice(-30);
-                this.persist();
+              if (described?.text && this.applyVideoSummary(observation, described.text, mark, incoming)) {
+                this.rememberVideoSummary(observation.sharedWork, described.text);
                 this.log('video.summary_prepared', { recipientId: contact.id, messageId: observation.messageId, videoId: observation.sharedWork.videoId });
               }
             } catch (error) {
@@ -1972,15 +2019,15 @@ export class ChatService {
             for (const observation of mediaObservations) {
               if (!observation.sharedWork?.videoId || !Array.isArray(observation.frames) || !observation.frames.length || observation.summary) continue;
               try {
+                const reused = this.reuseVideoSummary(observation.sharedWork.videoId);
+                if (reused) {
+                  this.applyVideoSummary(observation, reused.summary, mark, incoming);
+                  this.log('video.summary_reused', { recipientId: contact.id, messageId: observation.messageId, videoId: observation.sharedWork.videoId });
+                  continue;
+                }
                 const described = await this.agent.describeSharedVideo({ observation, signal });
-                const message = incoming.find(item => item.id === observation.messageId);
-                if (message && described?.text) {
-                  message.media = message.media || {};
-                  message.media.summary = described.text;
-                  observation.summary = described.text;
-                  const index = mark.context.findIndex(item => item.id === message.id);
-                  if (index >= 0) mark.context[index] = message; else mark.context = [...mark.context, message].slice(-30);
-                  this.persist();
+                if (described?.text && this.applyVideoSummary(observation, described.text, mark, incoming)) {
+                  this.rememberVideoSummary(observation.sharedWork, described.text);
                   this.log('video.summary_ready', { recipientId: contact.id, messageId: observation.messageId, videoId: observation.sharedWork.videoId });
                 }
               } catch (error) {

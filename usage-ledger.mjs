@@ -19,7 +19,7 @@ function add(target, record) { target.requests++; if (record.usage.totalTokens =
 export class UsageLedger {
   constructor({ stateDir = resolveRuntimePaths().stateDir, now = Date.now } = {}) { this.directory = path.join(stateDir, 'usage'); this.now = now; }
   record({ id = randomUUID(), source = 'api', kind = 'watch', model = '', usage } = {}) {
-    if (!['api','dsh'].includes(source) || !['watch','task','comment','spark','chat'].includes(kind) || typeof id !== 'string' || !/^[a-zA-Z0-9:_-]{1,128}$/.test(id)) throw new Error('用量记录来源或编号无效。');
+    if (!['api','dsh'].includes(source) || !['watch','task','comment','spark','chat','video'].includes(kind) || typeof id !== 'string' || !/^[a-zA-Z0-9:_-]{1,128}$/.test(id)) throw new Error('用量记录来源或编号无效。');
     const record = { id, source, kind, model: /^[a-zA-Z0-9._:/-]{1,128}$/.test(model) ? model : '未报告模型', at: new Date(this.now()).toISOString(), usage: normalizeUsage(usage) };
     fs.mkdirSync(this.directory, { recursive: true });
     fs.appendFileSync(path.join(this.directory, `${date(this.now())}.jsonl`), JSON.stringify(record) + '\n', { mode: 0o600 });
@@ -34,7 +34,7 @@ export class UsageLedger {
       const full = path.join(this.directory, file), stat = fs.lstatSync(full);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 32 * 1024 * 1024) { damagedRecords++; continue; }
       for (const line of fs.readFileSync(full, 'utf8').split('\n').filter(Boolean)) {
-        let record; try { record = JSON.parse(line); if (!record?.id || !['api','dsh'].includes(record.source) || !['watch','task','comment','spark','chat'].includes(record.kind) || date(Date.parse(record.at)) !== file.slice(0, 10)) throw 0; record.usage = normalizeUsage(record.usage); } catch { damagedRecords++; continue; }
+        let record; try { record = JSON.parse(line); if (!record?.id || !['api','dsh'].includes(record.source) || !['watch','task','comment','spark','chat','video'].includes(record.kind) || date(Date.parse(record.at)) !== file.slice(0, 10)) throw 0; record.usage = normalizeUsage(record.usage); } catch { damagedRecords++; continue; }
         if (seen.has(record.id)) continue; seen.add(record.id);
         add(total, record); const key = file.slice(0, 10); if (key === todayKey) add(today, record);
         if (!days.has(key)) days.set(key, { date: key, ...empty() }); add(days.get(key), record);

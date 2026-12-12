@@ -338,6 +338,9 @@ export class ChatAgent {
       if (choice?.message?.tool_calls?.length || choice?.finish_reason !== 'stop') throw new Error('视频摘要响应未完整结束。');
       result = { text: choice?.message?.content, usage: data.usage };
     }
+    // 视频摘要此前从不记账：宿主通道与直连两条分支都漏了，用量面板里读视频花了多少完全不可见。
+    // 摘要校验失败前也先记一笔，token 已经花掉了。
+    this.usageLedger?.record({ source: this.source || 'api', kind: 'video', model: this.config.model, usage: result?.usage });
     const text = String(result?.text || '').replace(/[\u0000-\u001f\u007f]/gu, ' ').trim();
     if (!text || text.length > 600) throw new Error('视频摘要为空或过长。');
     return { text: redact(text, [this.config.apiKey]) };
