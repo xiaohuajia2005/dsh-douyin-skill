@@ -263,7 +263,19 @@ export function recentDigestLines({ root, days = 2, contactId, maximum = 220, no
     if (record.promises?.length) parts.push('约好：' + record.promises.join('；'));
     if (record.followups?.length) parts.push('没聊完：' + record.followups.join('；'));
     const text = parts.join('；') || record.summary || '';
-    if (text) chunks.push(`昨天（${day.slice(5)}）${offset === 1 ? '' : '前两天'}聊过：${text}`);
+    // 日期与相对称呼必须一致：offset=2 是前天，不能再叫「昨天（12-11）前两天」。
+    // 日期与相对称呼必须一致：offset=2 是前天，不能再叫「昨天（12-11）前两天」。
+    if (text) chunks.push(`${offset === 1 ? '昨天' : '前天'}（${day.slice(5)}）聊过：${text}`);
   }
-  return chunks.join('\n').slice(0, maximum);
+  // 按整段取舍，别把最后一句从中间切断——模型读到半句比没给更糟。
+  const kept = [];
+  let size = 0;
+  for (const chunk of chunks) {
+    const piece = chunk.length > maximum ? chunk.slice(0, maximum) : chunk;
+    const cost = size ? piece.length + 1 : piece.length;
+    if (size + cost > maximum) break;
+    kept.push(piece);
+    size += cost;
+  }
+  return kept.join('\n');
 }

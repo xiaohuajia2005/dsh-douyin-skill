@@ -146,6 +146,21 @@ test('D10 注入只给指定联系人、只给最近两天', () => {
   assert.equal(recentDigestLines({ root, days: 2, contactId: 'conv:b', now }), '', '别人的日报不能串台');
 });
 
+test('D20 前天的称呼要对，超长时整段取舍不切半句', () => {
+  const root = tmp();
+  const now = Date.parse('2026-12-12T14:00:00Z');
+  // 单条 promise 会被裁到 60 字，用两条凑出接近上限的第一段，第二段自然放不下。
+  const long = '甲'.repeat(60);
+  writeDayDigest({ root, day: '2026-12-11', now, data: { finalized: true, contacts: [{ key: 'conv:a', name: '阿瓦达', topics: ['纯稚'], promises: [long, '乙'.repeat(60)] }] } });
+  writeDayDigest({ root, day: '2026-12-10', now, data: { finalized: true, contacts: [{ key: 'conv:a', name: '阿瓦达', topics: ['二胡'] }] } });
+  const text = recentDigestLines({ root, days: 2, contactId: 'conv:a', now, maximum: 150 });
+  assert.match(text, /^昨天（12-11）聊过：/, '第一天必须完整保留');
+  assert.ok(!/昨天（12-1[0-9]）前两天/.test(text), '不能再说成「昨天…前两天」');
+  assert.ok(!text.includes('前天（12-10）'), '放不下就整段丢掉，不切半句');
+  const roomy = recentDigestLines({ root, days: 2, contactId: 'conv:a', now, maximum: 800 });
+  assert.match(roomy, /前天（12-10）聊过：二胡/, '放得下时前天的内容要带上正确的称呼');
+});
+
 test('D11 事件文件只读尾部一段', () => {
   const file = path.join(tmp(), 'chat-events.jsonl');
   const rows = Array.from({ length: 40 }, (_, index) => `{"n":${index}}`);
