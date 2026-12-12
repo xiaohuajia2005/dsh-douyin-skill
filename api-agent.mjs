@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeUsage } from './usage-ledger.mjs';
+import { normalizeUsage } from './usage-ledger.mjs?v=1';
 import { videoImageParts } from './video-storyboard.mjs';
 import { parseEnv } from 'node:util';
 import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=19';

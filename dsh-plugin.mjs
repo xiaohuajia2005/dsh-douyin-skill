@@ -12,7 +12,7 @@ import { bindNativeSettingsRoutes } from './native-settings-transport.mjs?v=18';
 import { randomUUID } from 'node:crypto';
 import { ScheduledWatch } from './scheduled-watch.mjs';
 import { FriendInteractions } from './friend-interactions.mjs';
-import { UsageLedger } from './usage-ledger.mjs';
+import { UsageLedger } from './usage-ledger.mjs?v=1';
 import { DiagnosticsService } from './diagnostics.mjs?v=19';
 import { WatchOptions } from './watch-options.mjs';
 import { createShutdownBudget, formatShutdownReport } from './service/shutdown-budget.mjs';
