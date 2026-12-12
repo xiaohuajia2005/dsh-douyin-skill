@@ -1390,8 +1390,7 @@ export class ChatService {
     return digest;
   }
   // 昨天终稿 + 今天 22:00 后的草稿；十天检查一次太慢，这里每 10 分钟看一次，命中才动。
-  async maybeBuildDayDigest(signal) {
-    const now = Date.now();
+  async maybeBuildDayDigest(signal, { now = Date.now() } = {}) {
     if (now - (this.lastDigestCheckAt || 0) < 10 * 60_000) return;
     this.lastDigestCheckAt = now;
     if (this.digestBuilding) return;
@@ -1402,7 +1401,12 @@ export class ChatService {
     if (!previous || previous.finalized !== true) targets.push({ day: yesterday, finalized: true });
     const today = digestDay(now);
     const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', hour12: false }).format(new Date(now)));
-    if (hour >= 22 && !readDayDigest({ root, day: today })) targets.push({ day: today, finalized: false });
+    // 今天的草稿：22:00 起做。判「齐没齐」不能只看文件在不在——文件一写出来就存在了，
+    // 照那个判会永远停在第一轮的 2 个会话上。要按会话逐个看有没有摘要、有没有降级。
+    const draft = readDayDigest({ root, day: today });
+    const draftReady = Array.isArray(draft?.contacts) && draft.contacts.length > 0
+      && draft.contacts.every(item => item.summary && item.degraded !== true && item.pending !== true);
+    if (hour >= 22 && !draftReady) targets.push({ day: today, finalized: false });
     if (!targets.length) return;
     this.digestBuilding = true;
     try {

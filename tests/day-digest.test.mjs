@@ -261,6 +261,32 @@ test('D18 日报也记进用量账本，成本在面板上看得见', async () =
   } finally { delete process.env.DOUYIN_WIKI_ROOT; }
 });
 
+test('D19 今天的草稿要按会话逐个补，不能因为文件已存在就停', async () => {
+  const root = tmp();
+  const logFile = path.join(root, 'chat-events.jsonl');
+  fs.writeFileSync(logFile, [
+    incoming('conv:a', '在刷纯稚'), outgoing('conv:a', '记下了'),
+    incoming('conv:b', '今天好累'), outgoing('conv:b', '早点睡'),
+    incoming('conv:c', '第三个会话'),
+  ].join('\n') + '\n', 'utf8');
+  // 昨天先写成定稿，本轮就只会盯今天，调用次数才算得清。
+  writeDayDigest({ root, day: '2026-12-11', data: { finalized: true, contacts: [] } });
+  process.env.DOUYIN_WIKI_ROOT = root;
+  try {
+    let calls = 0;
+    const svc = digestService(logFile, { summarize: async ({ name }) => { calls += 1; return { topics: [name], summary: 'x', degraded: false, usage: { totalTokens: 10 } }; } });
+    const now = Date.parse('2026-12-12T23:00:00+08:00');
+    await svc.maybeBuildDayDigest(null, { now });
+    assert.equal(calls, 2, '第一轮只做两个会话');
+    assert.equal(readDayDigest({ root, day }).contacts.filter(item => item.pending).length, 1, '剩一个排队');
+    await svc.maybeBuildDayDigest(null, { now: now + 11 * 60_000 });
+    assert.equal(calls, 3, '文件已经存在也要接着补，否则永远停在第一轮那两个');
+    assert.ok(readDayDigest({ root, day }).contacts.every(item => item.summary), '第三轮之后应该全有摘要');
+    await svc.maybeBuildDayDigest(null, { now: now + 22 * 60_000 });
+    assert.equal(calls, 3, '草稿齐了之后不该再调模型');
+  } finally { delete process.env.DOUYIN_WIKI_ROOT; }
+});
+
 test('D15 模型失败也写降级日报，知识库不留空目录', async () => {
   const root = tmp();
   const logFile = path.join(root, 'chat-events.jsonl');
