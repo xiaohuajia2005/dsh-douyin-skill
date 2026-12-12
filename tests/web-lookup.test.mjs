@@ -168,3 +168,68 @@ test('解析输出时把查询标记清干净', () => {
   const parsed = parseChatOutput('哦是贝蒙斯坦[[DY_SEARCH:贝蒙斯坦]]', {});
   assert.equal(parsed.text, '哦是贝蒙斯坦');
 });
+
+// ---- 2026-12-12 承诺兜底：模型不吐标记、只把「我查一下」写进正文时，替它查一次 ----
+
+test('P1 模型把「我查一下」写进正文时，替它查一次再重答，承诺不落空', async () => {
+  const systems = [], asked = [];
+  const agent = agentWith({
+    searchProvider: async query => { asked.push(query); return { query, summary: '芒果TV《后会友期》的三组嘉宾', items: [{ title: '后会友期', url: 'https://a/1', snippet: '飞雪CP、纯稚CP、萌马组合' }] }; },
+    replyProvider: async ({ system }) => {
+      systems.push(system);
+      return systems.length === 1 ? { text: '诶嘿你这题有点东西，我查一下就答你' } : { text: '哦那是《后会友期》啊，飞雪纯稚萌马都是里面的人' };
+    },
+  });
+  const reply = await agent.reply({ messages: [
+    { id: 'm1', sender: 'incoming', text: '在刷纯稚，萌马，飞雪' },
+    { id: 'm2', sender: 'incoming', text: '你知道是什么吗' },
+  ] });
+  assert.equal(systems.length, 2, '承诺要触发第二轮');
+  assert.deepEqual(asked, ['在刷纯稚，萌马，飞雪'], '查询词该跳过「你知道是什么吗」这种纯提问');
+  assert.ok(systems[1].includes('这是你刚才说过要查的那一次的结果'), '第二轮要提醒承诺已兑现');
+  assert.equal(reply.text, '哦那是《后会友期》啊，飞雪纯稚萌马都是里面的人');
+  assert.equal(agent.lastWebLookup.trigger, 'promise');
+  assert.equal(agent.lastWebLookup.found, true);
+  assert.equal(agent.lastWebLookup.unresolved, undefined);
+});
+
+test('P2 「我查一下快递」这类日常动作不当成查资料', async () => {
+  const asked = [];
+  const agent = agentWith({
+    searchProvider: async query => { asked.push(query); return null; },
+    replyProvider: async () => ({ text: '我查一下快递到哪了' }),
+  });
+  const reply = await agent.reply({ messages: [{ id: 'm1', sender: 'incoming', text: '快递到哪了' }] });
+  assert.equal(asked.length, 0, '日常动作不该花一次联网查证');
+  assert.equal(reply.text, '我查一下快递到哪了');
+});
+
+test('P3 查不到也把承诺收回，不留空头支票', async () => {
+  const asked = [];
+  const agent = agentWith({
+    searchProvider: async query => { asked.push(query); return null; },
+    replyProvider: async ({ system }) => system.includes('【这次没查到】') ? { text: '这个我还真说不上来，你讲讲' } : { text: '我查查啊' },
+  });
+  const reply = await agent.reply({ messages: [{ id: 'm1', sender: 'incoming', text: '这玩意儿叫什么' }] });
+  assert.deepEqual(asked, ['这玩意儿叫什么']);
+  assert.equal(reply.text, '这个我还真说不上来，你讲讲');
+  assert.equal(agent.lastWebLookup.trigger, 'promise');
+  assert.equal(agent.lastWebLookup.found, false);
+});
+
+test('P4 重答仍说要查时只留痕，不替模型改字', async () => {
+  const agent = agentWith({
+    searchProvider: async query => ({ query, summary: 'x', items: [{ title: 'x', url: 'https://a/1', snippet: 'x' }] }),
+    replyProvider: async () => ({ text: '我查一下再说' }),
+  });
+  const reply = await agent.reply({ messages: [{ id: 'm1', sender: 'incoming', text: '这个梗你懂吗' }] });
+  assert.equal(agent.lastWebLookup.unresolved, true, '承诺没兑现要留痕，便于事后发现');
+  assert.equal(reply.text, '我查一下再说');
+});
+
+test('P5 证据块的承诺变体只在该轮生效，普通查证文案不变', () => {
+  const evidence = { query: 'q', summary: 's', items: [{ title: 't', url: 'https://a/1', snippet: 'x' }] };
+  assert.ok(!formatLookupEvidence(evidence).includes('这是你刚才说过要查的那一次的结果'));
+  assert.ok(formatLookupEvidence(evidence, { promised: true }).includes('这是你刚才说过要查的那一次的结果'));
+  assert.ok(formatLookupEvidence(null, { promised: true }).includes('绝不要再承诺查一次'));
+});

@@ -6,11 +6,29 @@ import { chatMessageSummary } from './chat-message.mjs';
 import { parseChatOutput, chatEmojiCatalog, stripInternalPayload } from './chat-output.mjs?v=3';
 import { buildChatPrompt, buildEmojiGuidance, buildStyleGuide, buildProactiveGuidance, buildProactiveOpening, buildWatchDecisionPrompt, buildMemoryExtractPrompts, buildVideoDescribeSystem, buildVideoMetadataPrefix, buildSimplifySystem, buildSearchGuidance, buildVisualIdentifySystem, buildVisualReplyRule, searchEnabled } from './agent/prompts.mjs?v=4';
 import { VISUAL_LIMITS, parseIdentifyOutput, visualFrameKey, pickCandidateQueries, verifyCandidates, buildVisualDossier } from './agent/visual-dossier.mjs';
-import { createWebLookup, sanitizeSearchQuery, formatLookupEvidence } from './service/web-lookup.mjs';
+import { createWebLookup, sanitizeSearchQuery, formatLookupEvidence } from './service/web-lookup.mjs?v=1';
 import { followUpGuard } from './chat/followup.mjs';
 
 // 模型认不出具体专名时会先只吐这一行；查到资料后带上去重答一轮。
 const SEARCH_MARKER = /\[\[DY_SEARCH:([^\]\r\n]{1,80})\]\]/u;
+
+// 2026-12-12：模型有时不吐标记，而是把承诺写进正文（实测发出过「诶嘿你这题有点东西，我查一下就答你」），
+// 于是这一轮既不查、也不会有第二句，承诺当场落空。出口识别这类说法，替它查一次再让它重答。
+// 只认「查/搜」后面紧跟承接词或句末的写法：「我查一下快递」这种日常动作不算查资料。
+const PROMISE_LOOKUP = /(?:我|让我|等|稍等|待我|我先)(?:去|来|帮你|给你)?[^。！？!?\n]{0,3}?(?:查|搜|检索)(?:一下|一查|查查|搜搜|搜)?(?=$|[\s，,。！？!?、]|啊|呀|哈|呢|哦|吧|就|再|然后|看|答|说|告诉)/u;
+
+// 承诺要查时，查询词只能从对方最后说的实质内容里取。
+// 「你知道是什么吗」这种纯提问查不出东西，往前找到一句有内容的；都很短就退回最后一句。
+function promiseQuery(messages) {
+  const incoming = messages.filter(item => item.sender === 'incoming' && typeof item.text === 'string' && item.text.trim());
+  if (!incoming.length) return '';
+  const QUESTION_ONLY = /(?:吗|呢|什么|怎么|为什么|为啥|哪个?|谁|多少|是不是|能不能|要不要)\s*[？?]?\s*$/u;
+  for (let index = incoming.length - 1; index >= Math.max(0, incoming.length - 4); index -= 1) {
+    const text = incoming[index].text.trim();
+    if (text.length >= 2 && !QUESTION_ONLY.test(text)) return text;
+  }
+  return incoming[incoming.length - 1].text.trim();
+}
 
 // 2026-12-12：上下文里的 [今天 21:04] / [12-02 21:14] 是给模型判断新旧的，模型会照着格式
 // 写进回复正文（实测发出过「[今天 21:04] 扭胯那下确实带感」）。出口一律剥掉行首的这类标记。
@@ -458,14 +476,18 @@ export class ChatAgent {
       // 认不出具体专名时模型只吐一个查询标记：替它查一次，再让它带着资料重答一轮。
       // 查不到/超时/引擎缺失都按「没查到」继续，绝不因此挡住这条回复。
       const wanted = searchable ? SEARCH_MARKER.exec(String(result?.text ?? ''))?.[1] : undefined;
-      if (wanted !== undefined) {
-        const query = sanitizeSearchQuery(wanted);
+      // 没吐标记但嘴上说要查：同样的代价替它查一次，否则对方等不到第二句。
+      const promised = searchable && wanted === undefined && PROMISE_LOOKUP.test(String(result?.text ?? '').replace(SEARCH_MARKER, ''));
+      if (wanted !== undefined || promised) {
+        const query = sanitizeSearchQuery(wanted !== undefined ? wanted : promiseQuery(messages));
         let found = null;
         if (query) { try { found = await this.searchProvider(query, { signal: combined }); } catch { found = null; } }
         combined.throwIfAborted();
-        this.lastWebLookup = { query, found: Boolean(found), itemCount: Array.isArray(found?.items) ? found.items.length : 0, at: new Date().toISOString() };
-        result = await Promise.race([generate(systemPrompt + formatLookupEvidence(found)), cancelled]);
+        this.lastWebLookup = { query, found: Boolean(found), itemCount: Array.isArray(found?.items) ? found.items.length : 0, trigger: promised ? 'promise' : 'marker', at: new Date().toISOString() };
+        result = await Promise.race([generate(systemPrompt + formatLookupEvidence(found, { promised })), cancelled]);
         record(result);
+        // 重答后还说要查，说明资料没帮上。只留痕不改正文——替它改字等于替它编话。
+        if (promised && PROMISE_LOOKUP.test(String(result?.text ?? ''))) this.lastWebLookup.unresolved = true;
       }
       combined.throwIfAborted();
       if (result?.tool_calls?.length || result?.toolCalls?.length) throw new Error('私信回复提供器返回了工具调用，未发送。');
