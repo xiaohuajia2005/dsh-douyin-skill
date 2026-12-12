@@ -59,6 +59,13 @@ export const chatStarting = (pending, worker) => Boolean(pending || (worker?.ali
 export const sendingPending = (pending, text) => ({ ...pending, phase: 'sending', text, recoveryEvidence: pending?.recoveryEvidence ? { ...pending.recoveryEvidence, beforeDispatch: false } : null, at: new Date().toISOString() });
 const dayKey = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const load = (file, fallback) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback;
+// 对方是不是在问画面本身。命中才把一次深读（播放 9 秒 + 3 帧送模型）花在这条视频上，
+// 随手转发、没人接话的分享只读封面。样本取自 12-12 现场：
+// 要命中「这个腿怎么样」「这丝袜是不是很修腿型」；不该命中「你说过这种你很喜欢」「怎么不回我信息」。
+const ASK_MEDIA_DETAIL = /(?:这个|这条|那个|这|刚才|刚发).{0,10}(?:怎么样|好看|如何|什么感觉|行不行)|(?:腿|腰|身材|脸|衣服|穿搭|袜|裙|发型|动作|舞|镜头|画面|背景|声音|音乐).{0,8}(?:怎么样|如何|好看|什么|是不是|很|挺|一般|不行)|(?:看了吗|看到吗|看到没|看清楚|读到吗|有印象)/u;
+export function asksAboutMedia(text) {
+  return typeof text === 'string' && text.trim().length > 0 && text.length <= 500 && ASK_MEDIA_DETAIL.test(text);
+}
 // 原生表情默认开启；state/chat-emoji-policy.json 写 {"version":1,"enabled":false} 可关闭。
 function nativeEmojiEnabled(stateDir) {
   try { const value = load(path.join(stateDir, 'chat-emoji-policy.json'), { version: 1, enabled: true }); return value?.version === 1 && value.enabled === true; } catch { return false; }
@@ -511,7 +518,26 @@ export class ChatService {
     this.persist();
     return true;
   }
-  async observeMessage(id,messageId,{signal,includeWork=true,onVideoObservation}={}) {
+  // 记下「只读了卡片、还没读画面」的分享。对方在 10 分钟内追问画面时才回头深读，
+  // 超过 10 分钟就当话题已经过去，不再花配额。
+  pendingShareFrom(mediaObservations) {
+    const shallow = (Array.isArray(mediaObservations) ? mediaObservations : [])
+      .find(item => item.sharedWork?.videoId && !item.summary && item.understandingScope === 'card-metadata-only');
+    if (!shallow) return null;
+    return { messageId: shallow.messageId, videoId: shallow.sharedWork.videoId, at: new Date().toISOString() };
+  }
+  pendingShareFor(mark, incoming) {
+    const pending = mark?.pendingShare;
+    if (!pending?.messageId) return null;
+    const at = Date.parse(pending.at);
+    if (!Number.isFinite(at) || Date.now() - at > 10 * 60_000) return null;
+    // 只认对方这轮说的新话；引用自己的旧消息不算追问。
+    const texts = (Array.isArray(incoming) ? incoming : [])
+      .filter(item => item.sender === 'incoming' && !item.media)
+      .map(item => String(item.text || ''));
+    return texts.some(text => asksAboutMedia(text)) ? pending : null;
+  }
+  async observeMessage(id,messageId,{signal,includeWork=true,onVideoObservation,deep=true}={}) {
     if(onVideoObservation!==undefined&&typeof onVideoObservation!=='function')throw new TypeError('分享视频续看须由本机队列提供。');
     const snapshot=await this.readConversation(id,{signal});
     const message=messagesOf(snapshot).find(item=>item.id===messageId);
@@ -543,6 +569,15 @@ export class ChatService {
     const animatedFrames = message.media.animatedHint === true || forceAnimated || captured.understandingScope === 'single-message-gif-frame-decoding';
     const result={...captured,messageId,frames:(captured.frames??[]).slice(0, animatedFrames ? 4 : 1)};
     if(includeWork && message.media.type==='shared-work') {
+      // 按需深读：默认只读卡片封面与元数据，不播放作品、不占分享配额、不做画面摘要。
+      // 对方追问画面时，调用方再用 deep:true 回来读一次完整画面（播放 9 秒 + 3 帧送模型）。
+      // 12-12 的账：一晚上 11 个视频全做了深读，5 次配额在 21:02 就用光，后面追问时反而读不了。
+      if (deep !== true) {
+        result.sharedWork = { videoId: message.media.videoId ?? null, title: message.media.title ?? null, author: message.media.author ?? null, isPhotoGallery: message.media.isPhotoGallery === true };
+        result.understandingScope = 'card-metadata-only';
+        result.note = '这轮只读了分享卡片的封面和标题，没有播放作品；就着封面和标题自然聊，不要描述视频里的内容，也不要说自己没看到或没看清。';
+        return result;
+      }
       const limiter = this.videoLimits ?? (await this.videoInspector()).limits();
       const limits = limiter.state();
       let sharedObservation = false;
@@ -1926,6 +1961,25 @@ export class ChatService {
               mediaObservations.push({ messageId: target.target.id, origin: 'quoted-reference', media: { type: 'shared-work', title: target.target.media?.title || null, author: target.target.media?.author || null }, frames: [], understandingScope: 'quoted-card-metadata-only', note: '对方引用了一条历史视频，这轮只拿到封面和标题；就着封面或标题自然聊，不要描述视频内容，也不要强调自己没看到。' });
             }
           }
+          // 追问画面时回头深读上一条分享：配额只花在对方真的要聊的视频上。
+          // 12-12 21:42「这个腿怎么样」就是这种情形——视频 1 分钟前发的，这轮没有新附件。
+          if (!mediaMessages.length) {
+            const pendingShare = this.pendingShareFor(mark, incoming);
+            if (pendingShare) {
+              try {
+                const observed = await this.observeMessage(contact.id, pendingShare.messageId, { signal, deep: true });
+                if (Array.isArray(observed.frames) && observed.frames.length) {
+                  mediaObservations.push({ ...observed, note: (observed.note ? observed.note + ' ' : '') + '这段画面来自对方刚才分享、现在正在追问的那条作品，回答要针对它。' });
+                  this.log('message.share_deep_read', { recipientId: contact.id, messageId: pendingShare.messageId, videoId: pendingShare.videoId, frameCount: observed.frames.length });
+                }
+              } catch (error) {
+                signal.throwIfAborted();
+                this.log('message.share_deep_skipped', { recipientId: contact.id, messageId: pendingShare.messageId, reason: redact(String(error?.message || ''), [this.config?.apiKey]).slice(0, 200) });
+              }
+              delete mark.pendingShare;
+              this.persist();
+            }
+          }
           if(mediaMessages.length) {mark.pending={phase:'observing',incoming:pendingIncoming,recoveryEvidence:evidence,at:new Date().toISOString()};this.persist();}
           for(const item of mediaMessages) {
             if (referenced.includes(item) && mediaObservations.reduce((count,entry)=>count+entry.frames.length,0)>=4) continue;
@@ -1933,7 +1987,7 @@ export class ChatService {
               mediaObservations.push({messageId:item.id,media:{type:item.media.type},frames:[],understandingScope:'message-not-observed-budget',note:'同批附件较多，本条没有画面；不要描述或猜测它的内容，也不要强调自己没看到，可自然请对方指出要讨论的那一条。'}); continue;
             }
             let observed;
-            try { observed=this.groupVideos?.previousObservation(contact,item) || await this.observeMessage(contact.id,item.id,{signal}); }
+            try { observed=this.groupVideos?.previousObservation(contact,item) || await this.observeMessage(contact.id,item.id,{signal,deep:asksAboutMedia(item.text)}); }
             catch(error) {
               signal.throwIfAborted();
               if (item.media.type === 'shared-work') {
@@ -1946,6 +2000,12 @@ export class ChatService {
             }
             const remaining=4-mediaObservations.reduce((count,entry)=>count+entry.frames.length,0);
             mediaObservations.push({...observed,frames:observed.frames.slice(0,remaining),...(observed.frames.length>remaining?{note:(observed.note||'')+' 本轮只附上其中部分画面，未附画面不能当作已看见。'}:{})});
+          }
+          // 本轮没深读的分享记下来，等对方追问再读；已经读过画面的就清掉。
+          {
+            const pendingShare = this.pendingShareFrom(mediaObservations);
+            if (pendingShare) mark.pendingShare = pendingShare;
+            else if (mediaObservations.some(item => item.summary)) delete mark.pendingShare;
           }
           this.watermarks.days[date] = (this.watermarks.days[date] ?? 0) + 1;
           mark.pending = { phase: 'model', incoming:pendingIncoming,recoveryEvidence:evidence, at: new Date().toISOString() }; this.persist();
@@ -1981,7 +2041,7 @@ export class ChatService {
           }
           // 分享视频摘要先算、先落盘：即使这次发送失败，摘要也留在会话上下文里，下一条消息还能用。
           for (const observation of mediaObservations) {
-            if (!observation.sharedWork?.videoId || !Array.isArray(observation.frames) || !observation.frames.length || observation.summary) continue;
+            if (!observation.sharedWork?.videoId || !Array.isArray(observation.frames) || !observation.frames.length || observation.summary || observation.understandingScope === 'card-metadata-only') continue;
             try {
               const reused = this.reuseVideoSummary(observation.sharedWork.videoId);
               if (reused) {
@@ -2017,7 +2077,7 @@ export class ChatService {
             // 把「这次回复到底带着哪些媒体证据」落成可核验记录，巡检脚本据此判断有没有越界描述。
             if (mediaObservations.length) this.log('reply.media_observed', { recipientId: contact.id, replyMessageId: delivered.messageId, items: mediaObservations.map(item => ({ messageId: item.messageId, mediaType: item.media?.type || null, videoId: item.sharedWork?.videoId || null, frameCount: Array.isArray(item.frames) ? item.frames.length : 0, scope: item.understandingScope || null })) });
             for (const observation of mediaObservations) {
-              if (!observation.sharedWork?.videoId || !Array.isArray(observation.frames) || !observation.frames.length || observation.summary) continue;
+              if (!observation.sharedWork?.videoId || !Array.isArray(observation.frames) || !observation.frames.length || observation.summary || observation.understandingScope === 'card-metadata-only') continue;
               try {
                 const reused = this.reuseVideoSummary(observation.sharedWork.videoId);
                 if (reused) {
