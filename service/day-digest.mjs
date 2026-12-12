@@ -264,7 +264,6 @@ export function recentDigestLines({ root, days = 2, contactId, maximum = 220, no
     if (record.followups?.length) parts.push('没聊完：' + record.followups.join('；'));
     const text = parts.join('；') || record.summary || '';
     // 日期与相对称呼必须一致：offset=2 是前天，不能再叫「昨天（12-11）前两天」。
-    // 日期与相对称呼必须一致：offset=2 是前天，不能再叫「昨天（12-11）前两天」。
     if (text) chunks.push(`${offset === 1 ? '昨天' : '前天'}（${day.slice(5)}）聊过：${text}`);
   }
   // 按整段取舍，别把最后一句从中间切断——模型读到半句比没给更糟。
