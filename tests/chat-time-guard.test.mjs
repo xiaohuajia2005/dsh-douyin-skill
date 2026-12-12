@@ -16,7 +16,7 @@
 // ============================================================
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ChatAgent } from '../chat-agent.mjs';
+import { ChatAgent, normalizeChatReplyText } from '../chat-agent.mjs';
 
 const NOW = new Date();
 const pad = value => String(value).padStart(2, '0');
@@ -111,4 +111,26 @@ test('[time-guard] T4 TIME_GUARD 每次请求只注入一次，且带可执行�
     assert.ok(call.system.includes('旧日期的消息可以自然提起'), '缺少"旧话只能当回忆"的用法说明');
   }
   assert.deepEqual(calls[0].system, calls[1].system, '同一上下文两次请求的 system 应完全一致，不累积');
+});
+
+test('[time-guard] T5 行首的时间标记在发出去之前剥掉，模型照抄的格式不能到对方手机里', () => {
+  // 现场：模型把上下文前缀当正文抄出来 ——「[今天 21:04] 扭胯那下确实带感」。
+  assert.equal(normalizeChatReplyText('[今天 21:04] 扭胯那下确实带感'), '扭胯那下确实带感');
+  assert.equal(normalizeChatReplyText('[12-02 21:14] 上次说的那个展'), '上次说的那个展');
+  assert.equal(normalizeChatReplyText('【今天 21:04】全角括号也要剥'), '全角括号也要剥');
+  assert.equal(normalizeChatReplyText('[今天 9:03]只说一句'), '只说一句');
+  // 多条消息每条都带标记时，逐行剥，保留换行结构。
+  assert.equal(normalizeChatReplyText('[今天 21:04] 第一句\n[今天 21:05] 第二句'), '第一句\n第二句');
+  // 正文中间提到的时间不是标记，不能误删。
+  assert.equal(normalizeChatReplyText('我 21:04 才下班'), '我 21:04 才下班');
+  assert.equal(normalizeChatReplyText('你说的 [今天 21:04] 我不懂'), '你说的 [今天 21:04] 我不懂');
+  // 只剩标记时按空回复处理，不发空消息。
+  assert.throws(() => normalizeChatReplyText('[今天 21:04]'), /为空/);
+});
+
+test('[time-guard] T6 TIME_GUARD 明确禁止把时间标记写进正文', async () => {
+  const { agent, calls } = agentWith();
+  await agent.reply({ messages: [incoming('i', '在干嘛', { timestamp: at(0, 19, 51).toISOString() })] });
+  assert.ok(calls[0].system.includes('回复正文里绝对不要写'), '提示词缺少「正文不许写标记」的约束');
+  assert.ok(calls[0].system.includes('也不要复述几点几分'), '提示词缺少「不要复述具体时刻」的约束');
 });

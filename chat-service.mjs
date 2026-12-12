@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=18';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=19';
+import { SafetyGate, REDIRECT_NOTE, rejectionText } from './safety-gate.mjs?v=1';
 import { ownShareNotes } from './share-notes.mjs?v=1';
 import { receivedEventSummary } from './chat-events.mjs?v=1';
 import { followUpCandidate } from './chat/followup.mjs';
@@ -174,6 +175,10 @@ export class ChatService {
     return result;
   }
   queueSuperseded(contact, mark, incoming, messages) {
+    // 内容安全守门人：只判风险，不改正文。判定在调用生成模型之前完成，
+    // 因为 low_risk 的处理方式是"不顺着聊、自然转移"，必须在下笔前就把方向改掉。
+    // 判定通道跟主模型走同一条：DSH 里 apiKey 为空，直连 HTTP 必然失败，只能复用宿主注入的提供器。
+    this.safety = new SafetyGate({ stateDir, config, provider: typeof agent.replyProvider === 'function' ? agent.replyProvider : undefined, log: (type, detail) => this.log(type, detail) });
     this.rememberReplyQualifications(contact, messages);
     const prior = mark.pending?.recoveryEvidence;
     const qualified = this.qualifiedEvidence(contact, messages), ids = new Set([...incoming.map(item => item.id), ...qualified.map(item => item.message.id)]);
@@ -810,6 +815,8 @@ export class ChatService {
   async begin(schedule, externalSignal) {
     this.clearReplyQualifications();
     if(!readFriendInteractionsEnabled(this.stateDir))throw new Error('好友互动总开关已关闭，未启动私信回复。');
+    // 守门人复用同一条通道：宿主在启动前才把提供器注入进来，构造时往往还没有。
+    if (this.safety) { this.safety.provider = provider; this.safety.noChannelNoted = false; }
     if (!this.config?.apiKey && typeof this.agent.replyProvider !== 'function') throw new Error('没有找到 DeepSeek API Key。');
     this.acquire();
     this.policy = validatePolicy(load(this.policyFile, this.policy));
@@ -1015,6 +1022,9 @@ export class ChatService {
     const stopRequest = load(this.stopFile, null);
     for (const record of mark.unanswered || []) {
       const evidence = qualifyNativeUnanswered(record, mark, messages, snapshot, contact, stopRequest);
+      // 守门人的暂停记在它自己的状态文件里，只清 mark 不够：轮询靠 safety.pausedUntil 过滤，
+      // 不清这里的话用户点了恢复也照样不回。冷却也一起清，否则下一轮立刻重判、再冻回去。
+      if (mark.safetyPaused) { this.safety.release(id); delete mark.safetyPaused; }
       if (evidence) { record.recoveryEvidence = evidence; mark.autoBacklog = null; this.log('backlog.native_arrival_qualified', { recipientId: contact.id, count: 1 }); }
     }
   }
@@ -1666,7 +1676,15 @@ export class ChatService {
       return false;
     }
     const replyContext = messages.slice(-20);
-    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, signal });
+    // 补答也要过守门人：这一轮虽然没有对方的新消息，但补答附带的画面可能就是擦边的。
+    // 高风险直接不补（没人要求你必须接着聊），低风险把话题挪开。
+    let safety = null;
+    try { safety = await this.safety.evaluate({ contact, messages: replyContext, mediaObservations: observations, purpose: 'follow-up', signal }); } catch (error) { signal.throwIfAborted(); this.log('safety.unavailable', { recipientId: contact.id, purpose: 'follow-up', message: redact(String(error?.message || error), [this.config?.apiKey]).slice(0, 160) }); }
+    if (safety?.action === 'reject') {
+      this.log('reply.followup_skipped', { recipientId: contact.id, messageId: candidate.reply.id, videoId: candidate.videoId, reason: '内容安全判定为高风险，不补答。', risk: safety.risk_level });
+      return false;
+    }
+    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal });
     signal.throwIfAborted();
     const delivered = await this.deliverReply(contact, mark, reply, messages, signal, snapshot);
     if (delivered?.confirmed === true) {
@@ -1694,7 +1712,9 @@ export class ChatService {
     this.assertOwned();
     this.pollRequested = false; this.busy = true; const signal = this.abort.signal;
     try {
-      const prioritized = [...this.policy.allowlist].sort((left, right) => Number(this.incomingPriority.has(right.id)) - Number(this.incomingPriority.has(left.id)));
+      // 安全暂停到期的会话在这里解除；暂停中的直接不读，别占走每轮只有两个的读取名额。
+      this.safety.clearExpired();
+      const prioritized = [...this.policy.allowlist].sort((left, right) => Number(this.incomingPriority.has(right.id)) - Number(this.incomingPriority.has(left.id))).filter(item => !this.safety.pausedUntil(item.id));
       const dueBacklog=new Set(prioritized.filter(contact=>this.autoDue(this.watermarks.contacts[contact.id])).map(contact=>contact.id));
       let toRead = new Set(prioritized.map(contact => contact.id));
       // 2026-11-21：补答回读——每 10 分钟把全部许可会话重读一遍，避免已读但未回的尾巴被 unread 探测跳过。
@@ -1789,6 +1809,14 @@ export class ChatService {
             const backfill = !this.inboundBackfill.has(contact.id);
             const added = this.inboundShares.record(contact, backfill ? messages : fresh);
             if (backfill) this.inboundBackfill.add(contact.id);
+        // 安全暂停兜底：poll 开头已经把这些会话过滤掉了，这里再挡一次，防止其它入口
+        // （恢复请求、补答回读）绕过暂停。到期就解除，回到正常判定。
+        const safetyUntil = Date.parse(mark.safetyPaused?.until || '');
+        if (Number.isFinite(safetyUntil)) {
+          if (safetyUntil > Date.now()) continue;
+          delete mark.safetyPaused; if (mark.status === 'paused' && /^内容风险命中/.test(mark.reason || '')) { mark.status = 'ready'; mark.reason = ''; }
+          this.persist(); this.log('safety.pause_cleared', { recipientId: contact.id });
+        }
             if (added) this.log('inbound_share.recorded', { recipientId: contact.id, count: added, backfill });
           } catch { this.log('inbound_share.unavailable', { recipientId: contact.id, code: 'INBOUND_SHARE_JOURNAL_UNAVAILABLE' }); }
           if (fresh.some((item) => item.sender === 'unknown')) { mark.pending = { phase: 'unclassified', incoming: fresh.map((item) => ({ id: item.id, sender: item.sender, text: item.text || '' })), at: new Date().toISOString() }; throw new Error('新消息方向未确认，联系人已暂停，消息未计入已处理水位。'); }
@@ -1878,13 +1906,21 @@ export class ChatService {
           const outputCatalog = this.outputAssets?.catalog() ?? [];
           const emojiCatalog = nativeEmojiEnabled(this.stateDir) ? this.emojiCatalog() : [];
           const tModelStart = Date.now();
-          const reply = await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), signal }); signal.throwIfAborted();
+          // 内容安全判定必须在生成之前：low_risk 的处理是"不顺着聊、把话题自然挪开"，
+          // 只有在下笔前改方向才有效。判定本身失败不阻断回复，按策略降级成换话题。
+          let safety = null;
+          try { safety = await this.safety.evaluate({ contact, messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, purpose: 'reply', signal }); } catch (error) { signal.throwIfAborted(); this.log('safety.unavailable', { recipientId: contact.id, message: redact(String(error?.message || error), [this.config?.apiKey]).slice(0, 160) }); }
+          const safetyReject = safety?.action === 'reject';
+          const reply = safetyReject
+            ? { text: rejectionText(this.safety.policy()), usage: null, safetyRejected: true }
+            : await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal }); signal.throwIfAborted();
           const tModelEnd = Date.now();
           // 认不出具体专名时模型会要求临时查一次；把查了什么、有没有查到留成可核对记录。
           if (this.agent.lastWebLookup) this.log('reply.web_lookup', { recipientId: contact.id, ...this.agent.lastWebLookup });
           // 画面核对：识别出哪些候选、核实了哪几个、耗时多少；失败也留一行，便于事后定位。
           if (this.agent.lastVisualIdentify) this.log('reply.visual_identified', { recipientId: contact.id, ...this.agent.lastVisualIdentify });
-          if(this.groupVideos&&contact.isGroup===true)for(const item of mediaMessages){const observed=mediaObservations.find(value=>value.messageId===item.id);if(observed)try{this.groupVideos.adoptReplyObservation(contact,item,observed,reply.text);}catch{this.log('group_video.note_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'});}}
+          // 拒绝语不是对该视频的回应，不能喂给群视频学习。
+          if(!safetyReject&&this.groupVideos&&contact.isGroup===true)for(const item of mediaMessages){const observed=mediaObservations.find(value=>value.messageId===item.id);if(observed)try{this.groupVideos.adoptReplyObservation(contact,item,observed,reply.text);}catch{this.log('group_video.note_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'});}}
           mark.pending.generatedText = reply.text; if(reply.stickerId)mark.pending.stickerId=reply.stickerId; if(reply.emojiName)mark.pending.generatedEmoji=reply.emojiName; this.persist();
           // 生成期间若用户已经回复，或对方又发消息，跳过本次发送。
           const latestSnapshot = await this.readConversationWithIdentityRetry(contact, { signal }); signal.throwIfAborted();
@@ -1952,7 +1988,8 @@ export class ChatService {
                 this.log('video.summary_failed', { recipientId: contact.id, messageId: observation.messageId, message: redact(error.message, [this.config?.apiKey]).slice(0, 200) });
               }
             }
-            await this.captureMemory(contact, replyContext, signal);
+            // 擦边那一轮不抽记忆：否则这些内容会沉淀进长期记忆，之后被主动开口或正常回复引用出来。
+            if (!safetyReject) await this.captureMemory(contact, replyContext, signal);
           }
         } catch (error) {
           markBrowserGone(error);
@@ -1999,7 +2036,17 @@ export class ChatService {
           else if(signal.aborted||error.code==='CHAT_MAINTENANCE_REVOKED'){mark.status='ready';mark.reason='';if(mark.pending){mark.pending.phase='stopped-before-send';mark.pending.restartAllowed=(this.stopContext?.preservePending===true||error.code==='CHAT_MAINTENANCE_REVOKED')&&mark.pending.recoveryEvidence?.beforeDispatch===true;if(mark.pending.restartAllowed)allowMaintenanceRecovery(mark.pending);mark.reason=mark.pending.restartAllowed?'维护前未开始发送，待核对消息恢复。':'停止前的未答消息已保留，默认不补发。';}}
           else { mark.status='paused';mark.reason=redact(error.message,[this.config?.apiKey]);mark.accountActionRequired=error.needsUserAction===true; if(error.code==='CHAT_CONVERSATION_IDENTITY_MISMATCH')mark.identityReviewRequired=true;this.backlogPause(mark,'waiting-contact-recheck'); }
           this.persist(); if (!signal.aborted) this.log('contact.paused', { recipientId: contact.id, message: mark.reason });
+          if (safety && safety.action !== 'continue') this.log('reply.safety', { recipientId: contact.id, replyMessageId: delivered?.messageId ?? null, risk: safety.risk_level, action: safety.action, source: safety.source, degraded: safety.degraded });
         }
+            // 高风险：拒绝语已经发出，把这个会话冻住。不冻的话，同一个人隔一条再试探一句，
+            // 每隔几秒就会收到一遍拒绝语，反而像在搭理他。
+            if (safetyReject) {
+              const pauseHours = Number(this.safety.policy().highRisk.pauseHours) || 0;
+              mark.safetyPaused = { at: new Date().toISOString(), until: pauseHours > 0 ? new Date(Date.now() + pauseHours * 3_600_000).toISOString() : null, risk: safety.risk_level, reason: safety.reason || null };
+              if (pauseHours > 0) { mark.status = 'paused'; mark.reason = '内容风险命中，本会话自动回复暂停至 ' + mark.safetyPaused.until.replace('T', ' ').slice(0, 16) + '。'; }
+              this.persist();
+              this.log('safety.rejected', { recipientId: contact.id, replyMessageId: delivered.messageId, risk: safety.risk_level, reason: safety.reason, source: safety.source, pauseUntil: mark.safetyPaused.until });
+            }
       }
       try { await this.refreshTrends(signal); } catch (error) { this.log('trends.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
       try { await this.runStyleLearning(signal); } catch (error) { this.log('style.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }

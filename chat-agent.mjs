@@ -12,8 +12,13 @@ import { followUpGuard } from './chat/followup.mjs';
 // 模型认不出具体专名时会先只吐这一行；查到资料后带上去重答一轮。
 const SEARCH_MARKER = /\[\[DY_SEARCH:([^\]\r\n]{1,80})\]\]/u;
 
+// 2026-12-12：上下文里的 [今天 21:04] / [12-02 21:14] 是给模型判断新旧的，模型会照着格式
+// 写进回复正文（实测发出过「[今天 21:04] 扭胯那下确实带感」）。出口一律剥掉行首的这类标记。
+const TIME_LABEL_PREFIX = /^\s*[\[【](?:今天\s*)?(?:(?:\d{1,2}[-/月]\d{1,2}\s*[日号]?\s*)?)?\d{1,2}[:：]\d{2}[\]】]\s*/u;
+function stripTimeLabels(raw) { return raw.split('\n').map((line) => line.replace(TIME_LABEL_PREFIX, '')).join('\n'); }
+
 export function normalizeChatReplyText(value) {
-  const text = typeof value === 'string' ? stripInternalPayload(value.trim().replace(/^(?:(?:\[自动回复\]|【自动回复】)\s*)+/u, '').replace(/\[\[(?:VOICE:[^\]]*|QQ_STICKER_ONLY|DY_STICKER:[^\]]*|DY_SEARCH:[^\]]*)\]\]/gu, '').replace(/\[\[QQ_BREAK\]\]/gu, '\n').replace(/\n{3,}/gu, '\n\n').trim()) : '';
+  const text = typeof value === 'string' ? stripInternalPayload(stripTimeLabels(value.trim().replace(/^(?:(?:\[自动回复\]|【自动回复】)\s*)+/u, '')).replace(/\[\[(?:VOICE:[^\]]*|QQ_STICKER_ONLY|DY_STICKER:[^\]]*|DY_SEARCH:[^\]]*)\]\]/gu, '').replace(/\[\[QQ_BREAK\]\]/gu, '\n').replace(/\n{3,}/gu, '\n\n').trim()) : '';
   if (!text || [...text].length > 1000) throw new Error('私信回复为空或超过 1000 个字符，未发送。');
   return text;
 }
@@ -92,7 +97,7 @@ const PROACTIVE_GUIDANCE = buildProactiveGuidance();
 const PROMPT = buildChatPrompt();
 
 // 2026-12-03：消息已带日期前缀，这里把「旧话只能当回忆」的判定规则交给模型。
-const TIME_GUARD = '\n\n【时间判定（很重要）】每条消息开头可能带日期标记：[今天 19:51] 是今天刚说的，[12-02 21:14] 这类是更早的历史。只有「今天」或不带标记的消息才算刚发生、正在发生的事。旧日期的消息可以自然提起（“上次你说过……”），但绝不能当成今天发生的事，也不能拿昨天的吃喝、行程、心情去接今天的新消息，除非对方今天先提。看时间再开口，隔天的旧话只说成回忆，不说成近况。';
+const TIME_GUARD = '\n\n【时间判定（很重要）】每条消息开头可能带日期标记：[今天 19:51] 是今天刚说的，[12-02 21:14] 这类是更早的历史。只有「今天」或不带标记的消息才算刚发生、正在发生的事。旧日期的消息可以自然提起（“上次你说过……”），但绝不能当成今天发生的事，也不能拿昨天的吃喝、行程、心情去接今天的新消息，除非对方今天先提。看时间再开口，隔天的旧话只说成回忆，不说成近况。这些日期标记和具体时刻只是给你判断用的：回复正文里绝对不要写 [今天 21:04] 这类标记，也不要复述几点几分、今天是几号。';
 
 function conversationContext(value) {
   if (value === undefined) return '';
@@ -334,7 +339,7 @@ export class ChatAgent {
     this.usageLedger?.record({ source: this.source || 'api', kind: 'chat', model: this.config.model, usage: data.usage });
     return String(choice?.message?.content || '');
   }
-  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [], avoidTexts = [], ownShareNotes = [], followUp = null } = {}) {
+  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [], avoidTexts = [], ownShareNotes = [], followUp = null, safetyNote = '' } = {}) {
     if (!['reply', 'group-video-observation', 'proactive', 'follow-up'].includes(purpose)) throw new Error('聊天模型用途无效。');
     const observingVideo = purpose === 'group-video-observation', proactive = purpose === 'proactive', usageKind = observingVideo ? 'watch' : 'chat';
     this.lastWebLookup = null;
@@ -422,7 +427,7 @@ export class ChatAgent {
       const emojiGuidance = allowedEmoji.length ? buildEmojiGuidance(allowedEmoji) : '';
       const watchContext=observingVideo?{persona:redact(manualPersona.slice(0,6000),[this.config.apiKey]),interests:(snapshot?.interests||[]).filter(i=>['like','dislike'].includes(i.signal)&&i.evidenceCount>0).slice(0,15).map(i=>({topic:String(i.topic).slice(0,100),signal:i.signal})),previousNote:typeof videoWatching?.previousNote==='string'?redact(videoWatching.previousNote.slice(0,1000),[this.config.apiKey]):'',segments:Number.isFinite(videoWatching?.segments)?videoWatching.segments:1,playbackProgressSeconds:Number.isFinite(videoWatching?.playbackProgressSeconds)?videoWatching.playbackProgressSeconds:null,frames:Number.isFinite(videoWatching?.frames)?videoWatching.frames:null,reachedEnd:videoWatching?.reachedEnd===true}:undefined;
       const searchable = Boolean(this.searchProvider) && purpose === 'reply' && !proactive;
-      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + evidenceGuard + followUpGuardText + pendingGuard + TIME_GUARD+(searchable ? buildSearchGuidance() : '');
+      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + evidenceGuard + followUpGuardText + pendingGuard + TIME_GUARD+(safetyNote ? '\n\n'+String(safetyNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,600) : '')+(searchable ? buildSearchGuidance() : '');
       const cancelled = new Promise((_, reject) => { abortHandler = () => reject(combined.reason); combined.addEventListener('abort', abortHandler, { once: true }); });
       // 识别遍跑在竞速之前：中途被取消时这个 promise 会先 reject，没人接就会冒未处理拒绝。
       cancelled.catch(() => {});

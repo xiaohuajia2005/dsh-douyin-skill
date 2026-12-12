@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-browser-local",
-  "version": "1.4.46",
+  "version": "1.4.47",
   "type": "module",
   "description": "DSH 原生抖音工具与独立 DeepSeek 本地助手",
   "license": "MIT",
@@ -89,6 +89,7 @@
     "public-comment-agent.mjs",
     "qq-sync.mjs",
     "runtime-paths.mjs",
+    "safety-gate.mjs",
     "spark-agent.mjs",
     "spark-service.mjs",
     "task-limits.mjs",
