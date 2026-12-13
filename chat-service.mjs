@@ -10,6 +10,7 @@ import { receivedEventSummary } from './chat-events.mjs?v=1';
 import { followUpCandidate } from './chat/followup.mjs';
 import { createVisualCache } from './service/visual-cache.mjs';
 import { createMemeWiki } from './meme-wiki.mjs';
+import { asksAboutWatched, watchRecallLines } from './service/watch-log.mjs?v=1';
 import { loadApiConfig, redact } from './api-agent.mjs';
 import { messageFingerprint, messageContent, messageContentEqual, messageWatermark, compareMessageWatermark, isOpenBacklogRecord, mapBacklogMessages, backlogOutgoingReadback, validBacklogQualification, qualifyNativeUnanswered } from './chat-message.mjs';
 import { OutboundCoordinator } from './outbound-send.mjs';
@@ -1214,7 +1215,7 @@ export class ChatService {
         budget.attempts++; queue.generationAttempts = (queue.generationAttempts || 0) + 1; queue.state = 'model';
         while (Object.keys(queue.generationContexts).length > 32) delete queue.generationContexts[Object.keys(queue.generationContexts)[0]];
         this.watermarks.days[dayKey()] = (this.watermarks.days[dayKey()] || 0) + 1; this.persist();
-        try { const reply = await this.agent.reply({ messages: context, mediaObservations: [], conversation: { displayName: contact.name, isGroup: contact.isGroup }, signal }); signal.throwIfAborted(); queue.text = normalizeChatReplyText(reply.text); queue.usage = reply.usage; queue.replySource = 'one-current-context-regeneration'; }
+        try { const reply = await this.agent.reply({ messages: context, mediaObservations: [], conversation: { displayName: contact.name, isGroup: contact.isGroup }, watchRecall: this.watchRecallFor(context), signal }); signal.throwIfAborted(); queue.text = normalizeChatReplyText(reply.text); queue.usage = reply.usage; queue.replySource = 'one-current-context-regeneration'; }
         catch (error) { if (signal.aborted) throw error; this.backlogPause(mark, 'bounded-generation-failed'); return; }
       }
       queue.watermark = messageWatermark(messages, snapshot); this.persist();
@@ -1356,6 +1357,21 @@ export class ChatService {
   digestContextFor(contactId) {
     try { return recentDigestLines({ root: digestRoot(), days: 2, contactId }); }
     catch { return ''; }
+  }
+  // 观看日报在人格目录旁边的 reports/videos，和 daily-report.mjs 写的是同一个位置。
+  watchReportsDir() {
+    const folder = this.agent?.personaMemory?.personaFolder;
+    return typeof folder === 'string' && path.isAbsolute(folder) ? path.join(path.dirname(folder), 'reports', 'videos') : '';
+  }
+  // 只有对方在问「你看了什么」才注入，平时不占 token。
+  // 12-12 那条「今天看了什么视频呀」答成了对方分享的红墙银杏，就是因为回复时
+  // 手里根本没有自己的观看记录，只能从对话里抓——谁说的都算到自己头上。
+  watchRecallFor(messages = []) {
+    try {
+      const incoming = (Array.isArray(messages) ? messages : []).filter(item => item?.sender === 'incoming').slice(-3);
+      if (!incoming.some(item => asksAboutWatched(item.text))) return '';
+      return watchRecallLines({ directory: this.watchReportsDir(), days: 2, now: Date.now() });
+    } catch { return ''; }
   }
   // 一天一份，按会话拆；每次最多生成 budget 个会话的水，剩下的留给下一轮，避免一口气把模型通道占满。
   async buildDayDigest({ day, finalized = true, budget = 2, signal } = {}) {
@@ -1833,7 +1849,7 @@ export class ChatService {
       this.log('reply.followup_skipped', { recipientId: contact.id, messageId: candidate.reply.id, videoId: candidate.videoId, reason: '内容安全判定为高风险，不补答。', risk: safety.risk_level });
       return false;
     }
-    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal });
+    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal });
     signal.throwIfAborted();
     const delivered = await this.deliverReply(contact, mark, reply, messages, signal, snapshot);
     if (delivered?.confirmed === true) {
@@ -2089,7 +2105,7 @@ export class ChatService {
           const safetyReject = safety?.action === 'reject';
           const reply = safetyReject
             ? { text: rejectionText(this.safety.policy()), usage: null, safetyRejected: true }
-            : await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal }); signal.throwIfAborted();
+            : await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal }); signal.throwIfAborted();
           const tModelEnd = Date.now();
           // 认不出具体专名时模型会要求临时查一次；把查了什么、有没有查到留成可核对记录。
           if (this.agent.lastWebLookup) this.log('reply.web_lookup', { recipientId: contact.id, ...this.agent.lastWebLookup });

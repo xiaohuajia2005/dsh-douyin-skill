@@ -113,6 +113,12 @@ export function sharedCardGuard({ messages, mediaObservations = [], ownShareNote
 
 const PROACTIVE_GUIDANCE = buildProactiveGuidance();
 
+// 2026-12-13：12-12 22:04 皖江问「今天看了什么视频呀」，答的是「刚看红墙配银杏」——
+// 那是对方当天分享给它的作品，而 11-29 问同一个问题答的还是同一条。回复时手里
+// 没有自己的观看记录，只能从对话里抓，谁说的都记到自己头上。这条常驻。
+const WATCH_HONESTY = '\n\n说到「我今天看了/刷到什么」时：只能依据上下文里的【本机观看记录】，那是真实记录；没有记录就说今天没怎么刷，不要编，也不要每次都说同一条。对方发给你的视频是对方看到的，不能算成你自己刷到的。';
+
+
 const PROMPT = buildChatPrompt();
 
 // 2026-12-03：消息已带日期前缀，这里把「旧话只能当回忆」的判定规则交给模型。
@@ -387,7 +393,7 @@ export class ChatAgent {
     this.usageLedger?.record({ source: this.source || 'api', kind: 'chat', model: this.config.model, usage: data.usage });
     return String(choice?.message?.content || '');
   }
-  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [], avoidTexts = [], ownShareNotes = [], followUp = null, safetyNote = '' } = {}) {
+  async reply({ messages, mediaObservations = [], conversation, outputCatalog = [], emojiCatalog = chatEmojiCatalog(), signal, purpose = 'reply',videoWatching, trends = '', styleNote = '', memoryContext = '', memeContext = '', watchRecall = '', proactiveKind = 'greet', proactiveLastText = '', pendingIds = [], avoidTexts = [], ownShareNotes = [], followUp = null, safetyNote = '' } = {}) {
     if (!['reply', 'group-video-observation', 'proactive', 'follow-up'].includes(purpose)) throw new Error('聊天模型用途无效。');
     const observingVideo = purpose === 'group-video-observation', proactive = purpose === 'proactive', usageKind = observingVideo ? 'watch' : 'chat';
     this.lastWebLookup = null;
@@ -475,7 +481,7 @@ export class ChatAgent {
       const emojiGuidance = allowedEmoji.length ? buildEmojiGuidance(allowedEmoji) : '';
       const watchContext=observingVideo?{persona:redact(manualPersona.slice(0,6000),[this.config.apiKey]),interests:(snapshot?.interests||[]).filter(i=>['like','dislike'].includes(i.signal)&&i.evidenceCount>0).slice(0,15).map(i=>({topic:String(i.topic).slice(0,100),signal:i.signal})),previousNote:typeof videoWatching?.previousNote==='string'?redact(videoWatching.previousNote.slice(0,1000),[this.config.apiKey]):'',segments:Number.isFinite(videoWatching?.segments)?videoWatching.segments:1,playbackProgressSeconds:Number.isFinite(videoWatching?.playbackProgressSeconds)?videoWatching.playbackProgressSeconds:null,frames:Number.isFinite(videoWatching?.frames)?videoWatching.frames:null,reachedEnd:videoWatching?.reachedEnd===true}:undefined;
       const searchable = Boolean(this.searchProvider) && purpose === 'reply' && !proactive;
-      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + evidenceGuard + followUpGuardText + pendingGuard + TIME_GUARD+(safetyNote ? '\n\n'+String(safetyNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,600) : '')+(searchable ? buildSearchGuidance() : '');
+      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + (watchRecall ? '\n\n' + String(watchRecall).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 900) : '') + WATCH_HONESTY + evidenceGuard + followUpGuardText + pendingGuard + TIME_GUARD+(safetyNote ? '\n\n'+String(safetyNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,600) : '')+(searchable ? buildSearchGuidance() : '');
       const cancelled = new Promise((_, reject) => { abortHandler = () => reject(combined.reason); combined.addEventListener('abort', abortHandler, { once: true }); });
       // 识别遍跑在竞速之前：中途被取消时这个 promise 会先 reject，没人接就会冒未处理拒绝。
       cancelled.catch(() => {});
