@@ -141,6 +141,8 @@ $dshInstallDirectory = 'C:\Apps\DSH Desktop'   # 换成实际安装目录
 
 安装器保留原 profile 副本，不删除登录、记忆或收据。
 
+克隆源码后先跑一次 `git-setup.sh`（Git Bash 里 `sh git-setup.sh`）——它只改本仓库的 `.git/config`：固定 `http.sslBackend=openssl` 绕开 Windows schannel 的证书吊销检查、给 `https://github.com/` 单独指定直连、本机若有备份裸库则登记 `remote local`。幂等可重复执行，不动全局配置。该网络必须走代理时用 `DSH_GIT_PROXY=http://127.0.0.1:7890 sh git-setup.sh`；想回到全局代理用 `DSH_GIT_PROXY=none`。
+
 ### 2. 首次配置
 
 1. DSH「模型」页先配好提供商 → 本插件里选一个**支持图片**的模型（插件不重复填写主模型 Key）。
