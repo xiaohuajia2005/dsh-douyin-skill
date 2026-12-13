@@ -130,9 +130,14 @@ dsh-douyin-browser-local@1.4.13
 dsh plugin --profile web add dsh-douyin-browser-local@1.4.13
 ```
 
-**源码版**——在仓库根目录：
+**源码版**——先克隆，再在仓库根目录安装：
 
 ```powershell
+# 克隆。Windows 的 schannel 常因「吊销服务器脱机」直接失败，这条命令带了绕过参数；
+# 若不加也能克隆成功，说明本机没这问题，后续脚本照跑。
+git -c http.sslBackend=openssl clone https://github.com/xiaohuajia2005/dsh-douyin-skill.git
+cd dsh-douyin-skill
+sh git-setup.sh                                # 固化本机 git 配置，见下
 pnpm install --frozen-lockfile
 $dshInstallDirectory = 'C:\Apps\DSH Desktop'   # 换成实际安装目录
 .\install-native.ps1 -DshRoot $dshInstallDirectory             # 只检查，不改配置
@@ -141,7 +146,7 @@ $dshInstallDirectory = 'C:\Apps\DSH Desktop'   # 换成实际安装目录
 
 安装器保留原 profile 副本，不删除登录、记忆或收据。
 
-克隆源码后先跑一次 `git-setup.sh`（Git Bash 里 `sh git-setup.sh`）——它只改本仓库的 `.git/config`：固定 `http.sslBackend=openssl` 绕开 Windows schannel 的证书吊销检查、让 `https://github.com/` 跟随你已设的全局 `http.proxy`（没设就直连）、本机若有备份裸库则登记 `remote local`，最后校验一次远端连通性。幂等可重复执行，不动全局配置。需要强制直连用 `DSH_GIT_PROXY=direct`；只让 GitHub 走某个代理用 `DSH_GIT_PROXY=http://127.0.0.1:7897`。
+`git-setup.sh` 只改本仓库的 `.git/config`，幂等可重复执行，不动全局配置：固定 `http.sslBackend=openssl`、让 `https://github.com/` 跟随你已设的全局 `http.proxy`（没设就直连）、本机若有备份裸库则登记 `remote local`，末尾校验一次远端连通性。需要强制直连用 `DSH_GIT_PROXY=direct`；只让 GitHub 走某个代理用 `DSH_GIT_PROXY=http://127.0.0.1:7897`。
 
 ### 2. 首次配置
 

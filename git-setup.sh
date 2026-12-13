@@ -10,6 +10,10 @@
 #   2. GitHub 的代理走向：默认跟随你已设的全局 http.proxy，可显式改成直连或指定代理
 #   3. 本机备份裸库 → 存在则登记 remote "local"，便于双写备份
 #
+# 注意：本脚本作用于已存在的仓库。首次 clone 在 schannel 下可能直接报
+#   CRYPT_E_REVOCATION_OFFLINE，用这条命令克隆即可（配置在 clone 之后才生效）：
+#   git -c http.sslBackend=openssl clone <url>
+#
 # 用法：
 #   sh git-setup.sh                           # 跟随全局代理（无全局代理则直连）
 #   DSH_GIT_PROXY=direct sh git-setup.sh      # 强制直连，压过全局代理
