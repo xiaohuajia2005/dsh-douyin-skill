@@ -68,6 +68,7 @@
     "group-reply-trigger.mjs",
     "client.js",
     "comment-browser.mjs",
+    "comment-read.mjs",
     "cordis.bundle.yml",
     "core.mjs",
     "daily-report.mjs",
