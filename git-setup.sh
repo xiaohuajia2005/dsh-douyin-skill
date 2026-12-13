@@ -1,7 +1,7 @@
 #!/bin/sh
 # git-setup.sh —— 一次设置，让当前克隆的仓库直接可用
 #
-# 只改本仓库的 .git/config，不动全局配置，也不入版本库（换机器重跑即可）。
+# 只改本仓库的 .git/config，不动全局配置；配置本身不在版本库里，换机器重跑即可。
 # 可重复执行，结果幂等。
 #
 # 解决三件事：
@@ -25,12 +25,12 @@ set -eu
 cd "$(dirname "$0")"
 
 if ! command -v git >/dev/null 2>&1; then
-  echo "x 找不到 git，请先安装 Git。" >&2
+  echo "! 找不到 git，请先安装 Git。" >&2
   exit 1
 fi
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
-  echo "x 当前目录不是 git 仓库：$(pwd)" >&2
+  echo "! 当前目录不是 git 仓库：$(pwd)" >&2
   echo "  源码压缩包解压出来的目录请先 git init 并添加远端，或直接 git clone。" >&2
   exit 1
 fi
