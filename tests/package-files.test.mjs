@@ -71,3 +71,20 @@ test('P6 私信层模块必须进包，否则 chat-service 导入即失败', () 
     assert.equal(covered(path), true, `${path} 必须进包`);
   }
 });
+
+// P7 守的是同一件事被写了两遍：宿主兼容窗口既写在 engines.dsh、又写在
+// peerDependencies["@deepseek-ai/dsh"]。改一处忘另一处会出现「engines 放行、peer 拦住」
+// 的怪状态——本机能跑、别人装不上，或者反过来装上了却跑不动。
+// 这条 peer 还必须留在 optional 里：它是宿主在运行时注入的，一旦被当普通依赖装进
+// 插件自己的 node_modules，进程里就有两份 dsh，instanceof、事件总线、设置注册全得错位。
+test('P7 engines.dsh 与 peer 的宿主区间必须一致，且 peer 必须是 optional', () => {
+  const range = pkg.peerDependencies?.['@deepseek-ai/dsh'];
+  assert.ok(range, 'peerDependencies 必须声明 @deepseek-ai/dsh，否则宿主版本不匹配也能装上');
+  assert.equal(pkg.engines?.dsh, range, 'engines.dsh 与 peerDependencies 的宿主区间必须一模一样');
+  assert.equal(pkg.peerDependenciesMeta?.['@deepseek-ai/dsh']?.optional, true,
+    '@deepseek-ai/dsh 必须标记 optional：它由宿主注入，不是要安装的依赖');
+  assert.equal(pkg.dependencies?.['@deepseek-ai/dsh'], undefined,
+    '@deepseek-ai/dsh 不能进 dependencies，否则 npm 会真的装出第二份宿主运行时');
+  assert.equal(pkg.optionalDependencies?.['@deepseek-ai/dsh'], undefined,
+    '@deepseek-ai/dsh 也不能进 optionalDependencies，同理仍会被安装');
+});
