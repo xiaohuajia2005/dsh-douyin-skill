@@ -7,13 +7,13 @@
 # 解决三件事：
 #   1. Windows 下 schannel 的证书吊销检查会让 push/fetch 偶发卡住或报
 #      "schannel: failed to receive handshake" → 固定 http.sslBackend=openssl
-#   2. 本机系统代理对 GitHub 时通时不通 → 为 https://github.com/ 单独指定直连
+#   2. GitHub 的代理走向：默认跟随你已设的全局 http.proxy，可显式改成直连或指定代理
 #   3. 本机备份裸库 → 存在则登记 remote "local"，便于双写备份
 #
 # 用法：
-#   sh git-setup.sh
-#   DSH_GIT_PROXY=http://127.0.0.1:7890 sh git-setup.sh   # 该网络下必须走代理
-#   DSH_GIT_PROXY=none sh git-setup.sh                    # 去掉直连覆盖，沿用全局代理
+#   sh git-setup.sh                           # 跟随全局代理（无全局代理则直连）
+#   DSH_GIT_PROXY=direct sh git-setup.sh      # 强制直连，压过全局代理
+#   DSH_GIT_PROXY=http://127.0.0.1:7897 sh git-setup.sh   # 只让 github.com 走这个代理
 #   DSH_LOCAL_MIRROR=/path/to/bare.git sh git-setup.sh    # 指定备份裸库位置
 
 set -eu
@@ -50,16 +50,22 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
 esac
 
 # --- 2. GitHub 代理策略 ------------------------------------------------------
-# 未设置 DSH_GIT_PROXY：默认直连（空值覆盖，压过全局 http.proxy）
-# DSH_GIT_PROXY=none：删除 URL 级覆盖，回到全局代理
-# DSH_GIT_PROXY=<url>：该地址只用于 github.com
+# 未设置：跟随全局 http.proxy（全局没有代理就是直连）——新克隆最不容易翻车
+# direct：强制直连，写空值压过全局代理
+# <url>：只让 github.com 走该代理
 GITHUB_PROXY=${DSH_GIT_PROXY-__unset__}
 if [ "$GITHUB_PROXY" = "__unset__" ]; then
+  GLOBAL_PROXY=$(git config --global --get http.proxy 2>/dev/null || true)
+  if [ -n "$GLOBAL_PROXY" ]; then
+    git config --local --unset-all "http.https://github.com/.proxy" 2>/dev/null || true
+    echo "OK  https://github.com/ 跟随全局代理 $GLOBAL_PROXY"
+  else
+    git config --local --replace-all "http.https://github.com/.proxy" ""
+    echo "OK  https://github.com/ 直连（全局未设 http.proxy）"
+  fi
+elif [ "$GITHUB_PROXY" = "direct" ]; then
   git config --local --replace-all "http.https://github.com/.proxy" ""
-  echo "OK  https://github.com/ 直连（URL 级代理已清空）"
-elif [ "$GITHUB_PROXY" = "none" ] || [ -z "$GITHUB_PROXY" ]; then
-  git config --local --unset-all "http.https://github.com/.proxy" 2>/dev/null || true
-  echo "OK  已移除 URL 级代理，沿用全局 http.proxy"
+  echo "OK  https://github.com/ 强制直连（已压过全局代理）"
 else
   git config --local --replace-all "http.https://github.com/.proxy" "$GITHUB_PROXY"
   echo "OK  https://github.com/ 走代理 $GITHUB_PROXY"
@@ -77,6 +83,16 @@ if [ -d "$MIRROR" ]; then
 else
   echo "-   跳过 remote local：$MIRROR 不存在（本机未建备份裸库）"
   echo "    建法：git clone --bare <origin-url> \"$MIRROR\""
+fi
+
+# --- 4. 连通性校验（只提示，不阻塞配置） --------------------------------------
+if git remote get-url origin >/dev/null 2>&1; then
+  if GIT_TERMINAL_PROMPT=0 git ls-remote --heads origin refs/heads/main >/dev/null 2>&1; then
+    echo "OK  origin 连通"
+  else
+    echo "!   连不上 origin（不影响本地提交与 remote local）"
+    echo "    这条网络必须走代理时：DSH_GIT_PROXY=http://127.0.0.1:7897 sh git-setup.sh"
+  fi
 fi
 
 # --- 回显 --------------------------------------------------------------------

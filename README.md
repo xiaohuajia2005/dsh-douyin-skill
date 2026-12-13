@@ -141,7 +141,7 @@ $dshInstallDirectory = 'C:\Apps\DSH Desktop'   # 换成实际安装目录
 
 安装器保留原 profile 副本，不删除登录、记忆或收据。
 
-克隆源码后先跑一次 `git-setup.sh`（Git Bash 里 `sh git-setup.sh`）——它只改本仓库的 `.git/config`：固定 `http.sslBackend=openssl` 绕开 Windows schannel 的证书吊销检查、给 `https://github.com/` 单独指定直连、本机若有备份裸库则登记 `remote local`。幂等可重复执行，不动全局配置。该网络必须走代理时用 `DSH_GIT_PROXY=http://127.0.0.1:7890 sh git-setup.sh`；想回到全局代理用 `DSH_GIT_PROXY=none`。
+克隆源码后先跑一次 `git-setup.sh`（Git Bash 里 `sh git-setup.sh`）——它只改本仓库的 `.git/config`：固定 `http.sslBackend=openssl` 绕开 Windows schannel 的证书吊销检查、让 `https://github.com/` 跟随你已设的全局 `http.proxy`（没设就直连）、本机若有备份裸库则登记 `remote local`，最后校验一次远端连通性。幂等可重复执行，不动全局配置。需要强制直连用 `DSH_GIT_PROXY=direct`；只让 GitHub 走某个代理用 `DSH_GIT_PROXY=http://127.0.0.1:7897`。
 
 ### 2. 首次配置
 
