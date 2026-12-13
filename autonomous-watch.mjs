@@ -6,9 +6,9 @@ import { ApiAgent, redact, watchDecisionMessages, parseWatchDecision } from './a
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { acquireStateLock, processAlive as alive } from './service/state-lock.mjs';
 import { AutonomousShare, isSharePreflightNotSent } from './autonomous-share.mjs?v=9';
-import { AutonomousComments, isCommentContentRejection } from './autonomous-comments.mjs?v=10';
+import { AutonomousComments, isCommentContentRejection } from './autonomous-comments.mjs?v=11';
 import { PublicCommentAgent } from './public-comment-agent.mjs?v=10';
-import { DailyReport } from './daily-report.mjs?v=9';
+import { DailyReport } from './daily-report.mjs?v=11';
 
 import { WatchOptions } from './watch-options.mjs';
 import { UsageLedger } from './usage-ledger.mjs?v=2';
