@@ -10,6 +10,7 @@
 //   V2 核实口径：「查到了东西」不等于「查到了它」，名字必须出现在标题或摘录里；
 //   V3 接线与降级：有图才识别、缓存命中不重复调用、失败一律不阻断回复。
 //   V4 表情包语用（2026-12-14）：表情只表示语气，不跑识别、不注入点名规则。
+//   V5 点明才聊（2026-12-14）：对方没让看、没问图的照片，同样不跑识别，资料里标记为陪衬。
 // ============================================================
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -277,9 +278,23 @@ test('V4 表情与照片同轮：只核对照片，表情帧不进识别遍', as
   assert.ok(replyCall.system.includes('【画面核对】'));
 });
 
-test('V4 聊天提示词写明表情包是语气、不是话题', () => {
+test('V4 聊天提示词写明：图要不要聊，看对方有没有点明', () => {
   const prompt = buildChatPrompt();
-  assert.ok(prompt.includes('表情包是对方说话的语气和情绪，不是这一轮要讨论的话题'));
-  assert.ok(prompt.includes('不写“这表情包挺有意思”'), '要明确禁止把图当对象点评');
-  assert.ok(prompt.includes('照片直接自然评价'), '原有看图口径不能被拆掉');
+  assert.ok(prompt.includes('图要不要聊，看对方有没有点明'));
+  assert.ok(prompt.includes('不要点评、不要描述画面、不要夸图、不要问图'), '要明确禁止把图当对象点评');
+  assert.ok(prompt.includes('就就着画面回应'), '对方让看时仍要能聊图，不能一刀切成不聊');
+});
+
+test('V5 没点明让看的照片：不跑识别遍，资料里标明只是陪衬', async () => {
+  const { agent, calls } = agentWith({ reply: '早点睡吧' });
+  const tired = { id: 'm1', sender: 'incoming', text: '今天好累', media: { type: 'image', images: [], understandingScope: 'single-message-image-resource' } };
+  const reply = await agent.reply({ messages: [tired], mediaObservations: [observation('m1')] });
+  assert.equal(reply.text, '早点睡吧');
+  assert.equal(calls.length, 1, '对方没让看，就不该多花一次识别调用');
+  assert.equal(agent.lastVisualIdentify, null);
+  assert.ok(!calls[0].system.includes('【画面核对】'), '不注入"要叫出名字"的规则');
+  const mediaPart = calls[0].messages.find(item => Array.isArray(item.content)).content
+    .find(item => typeof item.text === 'string' && item.text.includes('"messageId"'));
+  assert.ok(mediaPart.text.includes('"focus":"ambient"'), '资料里要标明这张图不是话题');
+  assert.ok(mediaPart.text.includes('不是本轮要聊的东西'), '要给出"接着对方说的事"的处理口径');
 });
