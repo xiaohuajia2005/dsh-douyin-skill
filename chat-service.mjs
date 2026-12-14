@@ -65,10 +65,15 @@ const load = (file, fallback) => fs.existsSync(file) ? JSON.parse(fs.readFileSyn
 // 对方是不是在问画面本身。命中才把一次深读（播放 9 秒 + 3 帧送模型）花在这条视频上，
 // 随手转发、没人接话的分享只读封面。样本取自 12-12 现场：
 // 要命中「这个腿怎么样」「这丝袜是不是很修腿型」；不该命中「你说过这种你很喜欢」「怎么不回我信息」。
-const ASK_MEDIA_DETAIL = /(?:这个|这条|那个|这|刚才|刚发).{0,10}(?:怎么样|好看|如何|什么感觉|行不行)|(?:腿|腰|身材|脸|衣服|穿搭|袜|裙|发型|动作|舞|镜头|画面|背景|声音|音乐).{0,8}(?:怎么样|如何|好看|什么|是不是|很|挺|一般|不行)|(?:看了吗|看到吗|看到没|看清楚|读到吗|有印象)/u;
+// 12-14 补：「你看了这个视频吗，有什么感想吗？」此前一个分支都不命中——原正则只认紧挨着的
+// 「看了吗」，中间插了「这个视频」就漏了，对方明说要感想也只回了封面。
+const ASK_MEDIA_DETAIL = /(?:这个|这条|那个|这|刚才|刚发).{0,10}(?:怎么样|好看|如何|什么感觉|什么感想|行不行)|(?:腿|腰|身材|脸|衣服|穿搭|袜|裙|发型|动作|舞|镜头|画面|背景|声音|音乐).{0,8}(?:怎么样|如何|好看|什么|是不是|很|挺|一般|不行)|(?:看了吗|看到吗|看到没|看清楚|读到吗|有印象)|看(?:了|过|完).{0,8}(?:吗|嘛|没有)|有(?:什么|啥)(?:感想|感觉|想法)|观后感|(?:觉得|认为|感觉).{0,6}(?:怎么样|如何|咋样)/u;
 export function asksAboutMedia(text) {
   return typeof text === 'string' && text.trim().length > 0 && text.length <= 500 && ASK_MEDIA_DETAIL.test(text);
 }
+// 分享视频"还没读画面"的待深读窗口。一次对话往往隔几十分钟才回到那条视频上，
+// 10 分钟会把正常追问挡在外面；真正的闸门是每天读视频的配额。
+export const PENDING_SHARE_WINDOW_MS = 6 * 60 * 60_000;
 // 原生表情默认开启；state/chat-emoji-policy.json 写 {"version":1,"enabled":false} 可关闭。
 function nativeEmojiEnabled(stateDir) {
   try { const value = load(path.join(stateDir, 'chat-emoji-policy.json'), { version: 1, enabled: true }); return value?.version === 1 && value.enabled === true; } catch { return false; }
@@ -523,8 +528,10 @@ export class ChatService {
     this.persist();
     return true;
   }
-  // 记下「只读了卡片、还没读画面」的分享。对方在 10 分钟内追问画面时才回头深读，
-  // 超过 10 分钟就当话题已经过去，不再花配额。
+  // 记下「只读了卡片、还没读画面」的分享。对方随后追问画面时才回头深读一次。
+  // 窗口原来只有 10 分钟，12-14 现场被打穿：对方 21:19 分享、21:53 才问「你看了这个视频吗，
+  // 有什么感想吗」，34 分钟早超窗，只能回封面。同一次对话里还会再聊这个视频，窗口按 6 小时算；
+  // 每天读视频的配额仍由 videoLimits 兜底，不会因为窗口放宽就无限读。
   pendingShareFrom(mediaObservations) {
     const shallow = (Array.isArray(mediaObservations) ? mediaObservations : [])
       .find(item => item.sharedWork?.videoId && !item.summary && item.understandingScope === 'card-metadata-only');
@@ -535,7 +542,7 @@ export class ChatService {
     const pending = mark?.pendingShare;
     if (!pending?.messageId) return null;
     const at = Date.parse(pending.at);
-    if (!Number.isFinite(at) || Date.now() - at > 10 * 60_000) return null;
+    if (!Number.isFinite(at) || Date.now() - at > PENDING_SHARE_WINDOW_MS) return null;
     // 只认对方这轮说的新话；引用自己的旧消息不算追问。
     const texts = (Array.isArray(incoming) ? incoming : [])
       .filter(item => item.sender === 'incoming' && !item.media)
@@ -2071,7 +2078,10 @@ export class ChatService {
           }
           // 追问画面时回头深读上一条分享：配额只花在对方真的要聊的视频上。
           // 12-12 21:42「这个腿怎么样」就是这种情形——视频 1 分钟前发的，这轮没有新附件。
-          if (!mediaMessages.length) {
+          // 12-14 补：对方问「你看了这个视频吗」时同时发了个表情，原来「这轮没有附件」这个前提
+          // 直接把表情算成附件、跳过深读。现在只让"这轮又有新分享视频"挡，表情、图片不挡。
+          const freshSharedWork = mediaMessages.some(item => item.media?.type === 'shared-work');
+          if (!freshSharedWork) {
             const pendingShare = this.pendingShareFor(mark, incoming);
             if (pendingShare) {
               try {

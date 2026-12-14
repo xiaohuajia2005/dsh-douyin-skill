@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { ChatService, asksAboutMedia } from '../chat-service.mjs';
 
 test('A1 追问画面的真实措辞要命中', () => {
-  for (const text of ['这个腿怎么样', '这丝袜是不是很修腿型', '这条好看吗', '看了吗', '画面怎么样', '这个有印象吗', '刚发的那个舞是什么']) {
+  for (const text of ['这个腿怎么样', '这丝袜是不是很修腿型', '这条好看吗', '看了吗', '你看了这个视频吗？', '看完了吗', '有什么感想', '观后感', '画面怎么样', '这个有印象吗', '刚发的那个舞是什么']) {
     assert.equal(asksAboutMedia(text), true, `该命中却没命中：${text}`);
   }
 });
@@ -44,9 +44,9 @@ test('A3 10 分钟内的追问才回头深读', () => {
   assert.equal(hit.videoId, '7684896061131405172');
 });
 
-test('A4 超过 10 分钟不再深读，配额留给当下', () => {
+test('A4 超过窗口不再深读，配额留给当下', () => {
   const svc = service();
-  const mark = { pendingShare: { messageId: 'm1', videoId: 'v', at: new Date(Date.now() - 11 * 60_000).toISOString() } };
+  const mark = { pendingShare: { messageId: 'm1', videoId: 'v', at: new Date(Date.now() - 7 * 60 * 60_000).toISOString() } };
   assert.equal(svc.pendingShareFor(mark, [incoming('这个腿怎么样')]), null);
 });
 
@@ -74,4 +74,30 @@ test('A6 只有卡片级观察才算待深读；读过画面的要清掉', () =>
   assert.equal(svc.pendingShareFrom([{ messageId: 'm1', frames: [{}] }]), null, '没有 videoId 不是分享作品');
   assert.equal(svc.pendingShareFrom([]), null);
   assert.equal(svc.pendingShareFrom(undefined), null);
+});
+
+// ------------------------------------------------------------
+// A7/A8：12-14 阿瓦达啃大瓜现场回放
+//
+// 对方 21:19 分享一条机器人泡面的作品（只读了封面），21:53 才问
+// 「你看了这个视频吗，有什么感想吗？」并同时发了一个表情。当时三处同时挡住：
+//   ① 这句措辞原正则一个分支都不命中（只认紧挨着的「看了吗」）；
+//   ② 10 分钟窗口早过（34 分钟）；
+//   ③ 同批带表情，让「这轮没有新附件」这个前提不成立，深读检查直接跳过。
+// 结果只能回「说实话只看了封面」——对方明说要感想，我们却自曝没看。
+// ------------------------------------------------------------
+
+test('A7 现场措辞与时长：34 分钟后问「你看了这个视频吗，有什么感想吗」仍要深读', () => {
+  const svc = service();
+  const mark = { pendingShare: { messageId: 'm1', videoId: '7718369300658097418', at: new Date(Date.now() - 34 * 60_000).toISOString() } };
+  const hit = svc.pendingShareFor(mark, [incoming('你看了这个视频吗，有什么感想吗？'), incoming('', { media: { type: 'emoji' } })]);
+  assert.ok(hit, '对方明说要感想，必须回头读那条视频');
+  assert.equal(hit.videoId, '7718369300658097418');
+});
+
+test('A8 同批带表情不影响追问判定；真正的新分享才该先看新的', () => {
+  const svc = service();
+  const mark = { pendingShare: { messageId: 'm1', videoId: 'v', at: new Date().toISOString() } };
+  assert.ok(svc.pendingShareFor(mark, [incoming('看了吗'), incoming('', { media: { type: 'emoji' } })]), '同批的表情不能把追问挡掉');
+  assert.ok(svc.pendingShareFor(mark, [incoming('有什么感想'), incoming('', { media: { type: 'image' } })]), '图片同样不挡');
 });
