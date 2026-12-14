@@ -9,6 +9,7 @@
 //   V1 解析与裁剪：脏输出宁可丢弃，也不要把半截名字送进提示词；
 //   V2 核实口径：「查到了东西」不等于「查到了它」，名字必须出现在标题或摘录里；
 //   V3 接线与降级：有图才识别、缓存命中不重复调用、失败一律不阻断回复。
+//   V4 表情包语用（2026-12-14）：表情只表示语气，不跑识别、不注入点名规则。
 // ============================================================
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,11 +20,15 @@ import {
   VISUAL_LIMITS, parseIdentifyOutput, visualFrameKey, pickCandidateQueries, verifyCandidates, buildVisualDossier,
 } from '../agent/visual-dossier.mjs';
 import { createVisualCache } from '../service/visual-cache.mjs';
+import { buildChatPrompt } from '../agent/prompts.mjs';
 import { ChatAgent } from '../chat-agent.mjs';
 
 const frame = (seed = 'alpha') => ({ mimeType: 'image/jpeg', data: Buffer.from(seed).toString('base64') });
 const message = (id, text = '这个你认得吗') => ({ id, sender: 'incoming', text, media: { type: 'image', images: [], understandingScope: 'single-message-image-resource' } });
 const observation = (id, seed = 'alpha') => ({ messageId: id, media: { type: 'image' }, understandingScope: 'single-message-image-resource', frames: [frame(seed)] });
+// 皖江哈士奇 11-06 的真实形状：一句「你好呀」后面跟一个表情，媒体类型是 emoji。
+const emojiMessage = (id, text = '你好呀') => ({ id, sender: 'incoming', text, media: { type: 'emoji', inline: true, label: null, understandingScope: 'single-message-image' } });
+const emojiObservation = (id, seed = 'emoji') => ({ messageId: id, media: { type: 'emoji' }, understandingScope: 'single-message-image', frames: [frame(seed)] });
 
 function agentWith({ identify, reply, search, visualCache } = {}) {
   const calls = [];
@@ -239,4 +244,42 @@ test('V3 dossier 结构：只带能核对的部分，不带链接与原文', () 
   );
   assert.deepEqual(payload, { see: '画面', text: '字', verified: [{ name: '甲', work: '作', sources: 2 }], unverified: ['乙'] });
   assert.ok(!JSON.stringify(payload).includes('http'));
+});
+
+// ---- V4 表情包语用（2026-12-14）----
+// 病史：对方发一句「你好呀」带个表情，回复是「你好呀，哈士奇，这表情包挺有灵性的」。
+// 两层原因都在这里锁住：① 表情不该触发"认出专名"的识别遍；② 提示词要说明表情是语气、不是话题。
+
+test('V4 只发表情：不跑识别遍、不注入画面核对规则，只接语气', async () => {
+  const { agent, calls } = agentWith({ reply: '你好呀' });
+  const reply = await agent.reply({ messages: [emojiMessage('m1')], mediaObservations: [emojiObservation('m1')] });
+  assert.equal(reply.text, '你好呀');
+  assert.equal(calls.length, 1, '表情包不应多花一次识别调用');
+  assert.ok(!calls[0].system.includes('【画面核对】'), '不能把"要叫出名字"的规则递给回复模型');
+  assert.equal(agent.lastVisualIdentify, null);
+});
+
+test('V4 表情与照片同轮：只核对照片，表情帧不进识别遍', async () => {
+  const { agent, calls } = agentWith({
+    identify: JSON.stringify({ see: '粉发少女', text: '', candidates: [{ name: '昔涟', work: '崩坏：星穹铁道', confidence: 0.9 }] }),
+    search: () => ({ summary: '', items: [{ title: '昔涟 - 崩坏：星穹铁道WIKI', snippet: '崩坏：星穹铁道角色' }] }),
+    reply: '哦哦看到了',
+  });
+  await agent.reply({
+    messages: [emojiMessage('m1'), message('m2')],
+    mediaObservations: [emojiObservation('m1', 'e1'), observation('m2', 'photo')],
+  });
+  const identifyCall = calls.find(item => item.maxTokens === VISUAL_LIMITS.identifyTokens);
+  assert.ok(identifyCall, '照片仍要核对专名');
+  const images = identifyCall.messages[0].content.filter(part => part.type === 'image_url');
+  assert.equal(images.length, 1, '只把照片送进识别遍，表情帧不参与');
+  const replyCall = calls.find(item => item.maxTokens === 512);
+  assert.ok(replyCall.system.includes('【画面核对】'));
+});
+
+test('V4 聊天提示词写明表情包是语气、不是话题', () => {
+  const prompt = buildChatPrompt();
+  assert.ok(prompt.includes('表情包是对方说话的语气和情绪，不是这一轮要讨论的话题'));
+  assert.ok(prompt.includes('不写“这表情包挺有意思”'), '要明确禁止把图当对象点评');
+  assert.ok(prompt.includes('照片直接自然评价'), '原有看图口径不能被拆掉');
 });
