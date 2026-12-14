@@ -138,3 +138,36 @@ test('A14 锚点取自己最后一条消息，不被更早的上下文带偏', (
   assert.equal(lastOutgoingAt(messages), SPOKE_AT);
   assert.equal(lastOutgoingAt([]), null, '没有自己说过话时返回 null，退回保守判定');
 });
+
+// ------------------------------------------------------------
+// E 段：新候选的筛选也在函数里做（2026-12-14 轮询报 discovered is not defined）
+//
+// 现场：重启后每个会话的轮询都在调用点抛 ReferenceError 被暂停，面板一直是
+// "尚未及时完成许可会话检查，暂不能确认在线"，好友会话全部收不到回复。
+// 原因是调用点自己筛 `discovered` 的那行被弄丢了；现在筛选搬进函数，
+// 调用点只解构返回值，E1~E3 钉住"水位里见过的绝不能再算新消息"。
+// ------------------------------------------------------------
+
+test('E1 水位里见过的消息不再算新候选，只有没见过的进 discovered', () => {
+  const messages = [
+    { id: 'msg:seen', sender: 'incoming', arrivalClassification: 'new-tail' },
+    incoming('msg:new', '2026-12-14T13:31:23.735Z'),
+  ];
+  const { discovered, old, recovered } = run(messages, { seen: ['msg:seen'] });
+  assert.deepEqual(discovered.map(item => item.id), ['msg:new'], '见过的那条不能重复处理');
+  assert.equal(old.length, 0);
+  assert.equal(recovered.length, 1);
+});
+
+test('E2 seen 传 Set 也认，空水位等价于全量候选', () => {
+  const messages = [incoming('msg:a', '2026-12-14T13:31:23.735Z')];
+  assert.deepEqual(run(messages, { seen: new Set(['msg:a']) }).discovered, []);
+  assert.equal(run(messages, { seen: new Set() }).discovered.length, 1, '没有水位时全量都是候选');
+  assert.equal(run(messages).discovered.length, 1, '不传 seen 时退回全量，老调用点行为不变');
+});
+
+test('E3 discovered 一定是数组：没有新消息时是空数组，调用点可以直接 .filter/.map', () => {
+  const { discovered } = run([], { seen: ['whatever'] });
+  assert.ok(Array.isArray(discovered), '返回值必须可迭代，否则调用点又会炸');
+  assert.deepEqual(discovered, []);
+});

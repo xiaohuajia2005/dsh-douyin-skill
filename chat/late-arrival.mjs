@@ -51,15 +51,25 @@ export function isLateArrival(item, since, { now = Date.now(), windowMs = LATE_A
   return now - createdAt <= Math.max(0, Number(windowMs) || LATE_ARRIVAL_WINDOW_MS);
 }
 
-// 返回 { old, recovered }：old 照旧只记水位；recovered 已改写成可直接回复的新尾巴。
+// 返回 { old, recovered, discovered }：old 照旧只记水位；recovered 已改写成可直接回复的新尾巴；
+// discovered 是"水位里没见过"的那部分新候选。
+//
+// seen 一并收进来算，是为了不让调用点自己先用 seen 过滤：2026-12-14 的那次手工改动
+// 把调用点的 `const discovered = ...` 整行弄丢，轮询每条会话都在这里抛
+// "discovered is not defined"、被暂停，面板上就一直是"尚未及时完成许可会话检查"。
+// 筛选搬进函数里，调用点只能拿到返回值，漏声明这一类事故在结构上就不成立。
+//
 // since 缺省时退回 lastCheckedAt：严格更晚才救，同一秒也不算。
 export function splitLateArrivals({
-  messages = [], qualifiedIds = new Set(), lastCheckedAt = null, since = undefined, now = Date.now(),
+  messages = [], seen = [], qualifiedIds = new Set(), lastCheckedAt = null, since = undefined, now = Date.now(),
 } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const seenIds = seen instanceof Set ? seen : new Set(Array.isArray(seen) ? seen : []);
+  const discovered = list.filter((item) => !seenIds.has(item?.id));
   const anchor = Number.isFinite(since) ? since : Date.parse(lastCheckedAt || '');
   const old = [];
   const recovered = [];
-  for (const item of Array.isArray(messages) ? messages : []) {
+  for (const item of discovered) {
     if (!OLD_ARRIVAL_KINDS.includes(item?.arrivalClassification) || qualifiedIds.has(item?.id)) continue;
     if (isLateArrival(item, anchor, { now })) {
       recovered.push({ ...item, arrivalClassification: 'new-tail', eligibleForReply: true, recoveredFrom: 'late-arrival-timestamp' });
@@ -67,5 +77,5 @@ export function splitLateArrivals({
     }
     old.push(item);
   }
-  return { old, recovered };
+  return { old, recovered, discovered };
 }

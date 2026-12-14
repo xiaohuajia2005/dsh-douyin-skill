@@ -8,6 +8,24 @@ const sharingActive = share => share.enabled === true && share.inProgress === tr
   && share.paused !== true && share.recoveryRequired !== true && Array.isArray(share.needsReview) && share.needsReview.length === 0
   && share.activity?.status === 'sending' && ['reserved', 'clicking'].includes(share.activity.phase)
   && typeof share.activity.operationId === 'string' && Boolean(share.activity.operationId);
+// 检查"慢"和检查"停住"要说清是两回事：上一轮在会话检查里抛了代码级异常时，
+// 水位不会前进，面板却只显示"尚未及时完成许可会话检查"，看不出是故障（2026-12-14 现场：
+// 调用点漏了 discovered 声明，五个会话每轮都抛错被暂停，用户只看到这句没头没尾的提示）。
+const CRASH_MESSAGE = /is not defined|is not a function|is not iterable|not a constructor|Cannot read propert|Unexpected token/i;
+const recentCheckCrash = (events, now, maxAge = 10 * 60_000) => {
+  const list = Array.isArray(events) ? events : [];
+  let latest = null;
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const item = list[index];
+    // 中途重启过就作废：那次报错的进程已经不在，留着只会误导。
+    if (item?.type === 'service.started' || item?.type === 'chat.prepared') return null;
+    if (item?.type === 'contact.paused') { latest = item; break; }
+  }
+  if (!latest || !CRASH_MESSAGE.test(String(latest.message || ''))) return null;
+  const at = timeOf(latest.at);
+  if (!Number.isFinite(at) || now - at > maxAge) return null;
+  return { at, message: String(latest.message).trim().slice(0, 80) };
+};
 export function interactionPresence({chat={},share={},watch={},modelReady=false,friend,now=Date.now()}={}) {
   const selected = chat.policy?.allowlist || [], contacts = (chat.contacts || []).filter(item => selected.some(row => row.id === item.id));
   const readyCount = selected.filter(item => contacts.some(mark => mark.id === item.id && mark.status === 'ready')).length;
@@ -56,7 +74,11 @@ export function interactionPresence({chat={},share={},watch={},modelReady=false,
     if (unknown || stalled) return result('attention',false,'回复暂缓','部分许可会话尚未恢复，处理状态会继续更新；未确认发送不会自动重发。');
     if (!available.length && isolated.length) return result('attention',false,'会话身份或许可未就绪','请重新读取联系人并确认许可名单；身份未通过的会话保持暂停。');
     if (available.length+isolated.length!==selected.length) return result('preparing',false,'准备中','正在核对所选会话的接收状态。');
-    if (available.some(item=>!freshAt(item.lastCheckedAt,checkMaxAge+1))) return result('attention',false,'消息检查延迟','尚未及时完成许可会话检查，暂不能确认在线。');
+    if (available.some(item=>!freshAt(item.lastCheckedAt,checkMaxAge+1))) {
+      const crash = recentCheckCrash(chat.events, now);
+      if (crash) return result('attention',false,'消息检查出错',`上一轮在会话检查里报错停住，暂不能确认在线：${crash.message}。重启回复服务后再看。`);
+      return result('attention',false,'消息检查延迟','尚未及时完成许可会话检查，暂不能确认在线。');
+    }
 
     if (hasAutomatic || pending.length || countOf(chat.recovery?.recoverableCount)>0) return result('replying',true,'在线 · 回复中','正在处理许可会话的消息。');
     if (sharingActive(share)) return result('sharing',true,'在线 · 分享中','正在向许可会话分享当前作品，好友新消息仍会继续检查。');

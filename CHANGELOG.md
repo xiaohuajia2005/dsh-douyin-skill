@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.4.57（2026-12-14）
+
+- **会话检查漏一行声明，重启后全线停摆。** 1.4.56 收尾时 `chat-service.mjs` 读会话那段里的 `const discovered = messages.filter((item) => !seen.has(item.id));` 丢了，紧跟着的 `splitLateArrivals({ messages: discovered, ... })` 于是每轮、每条会话都抛 `ReferenceError: discovered is not defined`。抛错点在写 `lastCheckedAt` 之前，水位再也不会前进，五个会话的时间戳全冻在 21:51:14–21:51:36；面板的判据是"许可会话超过 100 秒没检查完"，于是只显示「尚未及时完成许可会话检查，暂不能确认在线。」——看着像登录或授权问题，实际是代码故障。事件流 21:51:42 起连续五条 `contact.paused` / `discovered is not defined` 就是现场。
+- **把"筛掉见过的消息"搬进 `chat/late-arrival.mjs`。** `splitLateArrivals` 增加 `seen` 参数，自己算 `discovered`，随 `{ old, recovered, discovered }` 一起返回，调用点只解构。漏声明这类事故在结构上不再成立——原来调用点得先自己筛一遍，手工合并一次就可能丢。
+- **面板区分"检查慢"和"检查崩"。** `interaction-status.mjs` 判出水位过期后，再看最近一条 `contact.paused`：如果原因像代码级异常（is not defined / is not a function / Cannot read propert 等），改报「消息检查出错」并把原文带出来（截 80 字）；十分钟前的旧报错、以及中途经历过 `service.started`／`chat.prepared` 的都不算，避免误导。业务性暂停（未取得新到达资格、待核对）仍走原来的提示。
+- 测试新增 `tests/interaction-status.test.mjs` 6 条（新鲜照旧在线、真慢、真崩、重启作废、业务暂停不冒充崩溃、十分钟前不作数），`late-arrival` 加 E1–E3（`seen` 支持数组 / Set / 缺省，返回值一定是数组）。全量 837 绿。变异验证：去掉报错识别 → P3 红；去掉"重启作废" → P4 红；忽略 `seen` → E1/E2 红。
+- 现场收尾：修复后的进程起服务后再无 `discovered is not defined`，水位 3–31 秒，五个会话全部 `ready`；顺手归档 42 条过期待答（开放项 57 → 1，剩谢太傅 1 条在窗口内），`autoBacklog.retryCount` 由 20 归零。
+
 ## 1.4.56（2026-12-14）
 
 - **迟到的新消息不再靠补答兜底。** 读会话是相对窗口模式，判"新尾巴"要窗口对得上、页面确认滚到最新端，缺一个就落进 `baseline` / `known-old-window` / `old-history`，被当成加载出来的历史行只记水位。皖江哈士奇 12-14 就卡在这：对方 21:31:23 发「你好。」，21:34:21 被判历史跳过，21:36:31 才由十分钟一次的补答捞回来，迟了五分多钟；这个会话当天四次新消息全走这条路，用户看到的就是"会话卡住不回"。

@@ -1958,12 +1958,11 @@ export class ChatService {
           const retry = this.takeSuperseded(contact, messages), retried = retry.incoming; delete mark.retry;
           const qualified = this.qualifiedEvidence(contact, messages), qualifiedIds = new Set([...qualified.map(item => item.message.id), ...retry.qualifiedIncoming.map(item => item.message.id)]);
           restoreEvidence = { ...restoreEvidence, qualifiedIncoming: [...(restoreEvidence?.qualifiedIncoming || []), ...qualified, ...retry.qualifiedIncoming] };
-          const discovered = messages.filter((item) => !seen.has(item.id));
           // 2026-12-14：窗口对齐没认出新尾巴时，对方刚发的消息会被当成加载出来的历史行丢掉，
           // 只能等十分钟一次的补答兜底（皖江哈士奇 21:31:23 的「你好。」迟了五分多钟）。
           // 时间戳是独立证据：晚于上次读完的时间就不是历史。判定在 chat/late-arrival.mjs。
           const replyAnchor = lastOutgoingAt(messages);
-          const { old: oldHistory, recovered: recoveredLate } = splitLateArrivals({ messages: discovered, qualifiedIds, lastCheckedAt: mark.lastCheckedAt, since: replyAnchor ?? undefined });
+          const { old: oldHistory, recovered: recoveredLate, discovered } = splitLateArrivals({ messages, seen, qualifiedIds, lastCheckedAt: mark.lastCheckedAt, since: replyAnchor ?? undefined });
           if (recoveredLate.length) this.log('message.late_arrival_recovered', { recipientId: contact.id, messageIds: recoveredLate.map((item) => item.id), createdAt: recoveredLate.map((item) => item.nativeCreatedAt || null), since: Number.isFinite(replyAnchor) ? new Date(replyAnchor).toISOString() : null, previousCheckedAt: mark.lastCheckedAt || null, message: '窗口对齐没认出这是新消息，按时间戳救回并直接回复，不再等补答。' });
           // 2026-11-21：已读水位但一直是最后一条、且没有回复的私信，允许在时间窗内补答（默认 12 小时、最多 2 次）。
           // 2026-11-22：补答前先看一眼输入框——本人正在写这条会话就不插话，也不占补答次数。
