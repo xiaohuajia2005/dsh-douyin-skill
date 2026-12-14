@@ -102,7 +102,9 @@ export class ChatService {
     // 缓存不可用只是退化成"每次重新识别"，不影响回复，所以这里吞掉异常。
     try { if (this.agent && !this.agent.visualCache) this.agent.visualCache = createVisualCache(path.join(stateDir, 'visual-identify.json')); } catch { /* 保持无缓存 */ }
     this.outputAssets = outputAssets ?? (typeof browser?.sendImageMessage === 'function' ? new ChatOutputAssets() : null);
-    this.outbound = outboundCoordinator ?? new OutboundCoordinator({ stateDir, source: browser.controller?.source === 'dsh-chat' ? 'dsh' : 'api' });
+    // 发送锁被超租约接管时留痕：pid 仍在但锁过期，通常意味着持有者被强杀、
+    // pid 又被别的程序复用（现场见过锁卡死 13 分钟，所有回复被归档）。
+    this.outbound = outboundCoordinator ?? new OutboundCoordinator({ stateDir, source: browser.controller?.source === 'dsh-chat' ? 'dsh' : 'api', onReclaim: info => this.log('outbound.lock_reclaimed', { ...info, message: '发送锁超过租约未释放，已接管并重试；原持锁者多半已被强杀。' }) });
     this.policyFile = path.join(stateDir, 'chat-policy.json');
     this.watermarkFile = path.join(stateDir, 'chat-watermarks.json');
     this.logFile = path.join(stateDir, 'chat-events.jsonl');

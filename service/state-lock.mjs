@@ -24,10 +24,27 @@ export const STATE_LOCK_BUSY = 'STATE_LOCK_BUSY';
 
 // 探活口径与运行环境一致：ESRCH 才算死，EPERM 说明进程存在但属于其他用户（视为活）。
 // pid 不合法一律按"死"处理——它不可能持有我们写下的锁。
+//
+// 边界（必须写清楚）：pid 会被系统复用。持锁进程被强杀后，同一个 pid 可能落到
+// 完全无关的程序上，于是这里长期返回 true，锁永远"活着"。单靠 pid 无法识别这种情况，
+// 所以 acquireStateLock 另有锁龄兜底（见 lockExpired）。
 export function processAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try { process.kill(pid, 0); return true; }
   catch (error) { return error.code === 'EPERM'; }
+}
+
+// 租约上限：控制锁保护的是一次内存操作或一次发送编排，正常远低于这个量级。
+// 超过即说明持有者已经不可能还在正常推进（被强杀、卡死或 pid 被复用）。
+export const DEFAULT_LEASE_MS = 180_000;
+
+/** 锁文件自创建起的时间。用 mtime 而不是锁内字段，旧锁（没有 createdAt）也能判定。 */
+export function lockExpired(file, leaseMs = DEFAULT_LEASE_MS, now = Date.now) {
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 3_600_000) return false;
+  try {
+    const age = now() - Math.floor(fs.statSync(file).mtimeMs);
+    return Number.isFinite(age) && age >= leaseMs;
+  } catch { return false; }
 }
 
 export function readLockOwner(file) {
@@ -49,32 +66,35 @@ export function lockState(file) {
   return { present: true, owner, validOwner, alive, stale: validOwner && !alive };
 }
 
-function describeBusy(state) {
+function describeBusy(state, { expired = false, leaseMs = DEFAULT_LEASE_MS } = {}) {
+  if (expired) return `发送锁已 ${Math.round(leaseMs / 1000)} 秒没有释放（pid ${state.owner?.pid ?? '?'} 仍在，可能是 pid 被复用或事务卡死），按过期处置。`;
   if (!state.validOwner) return '锁文件无法核对持有者（为空、损坏或被手工改动），未自动删除。';
   if (state.alive) return `另一个进程（pid ${state.owner.pid}）正在处理，请稍后重试。`;
   return `持有者进程（pid ${state.owner.pid}）已退出，但按当前策略不允许自动接管，请人工核对。`;
 }
 
 // stale 取值：
-//   'reclaim'  持有者已死即接管（控制锁默认）
+//   'reclaim'  持有者已死**或锁已过期**即接管（控制锁默认）
 //   'block'    任何冲突都不接管（操作锁应显式用这个）
-//   (state) => 'reclaim' | 'block'   由调用方按收据判定
+//   (state, { expired }) => 'reclaim' | 'block'   由调用方按收据判定
 // 接管只做一次：unlink 与重新 open 之间可能被别人插入，第二次 EEXIST 一律报忙。
-export function acquireStateLock(file, { owner = {}, stale = 'reclaim', busyMessage, onBusy } = {}) {
+export function acquireStateLock(file, { owner = {}, stale = 'reclaim', busyMessage, onBusy, leaseMs = DEFAULT_LEASE_MS, now = Date.now } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const record = { pid: process.pid, token: randomUUID(), createdAt: new Date().toISOString(), ...owner };
+  const record = { pid: process.pid, token: randomUUID(), createdAt: new Date(now()).toISOString(), startedAt: now() - Math.round(process.uptime() * 1000), ...owner };
   for (let attempt = 0; ; attempt++) {
     let descriptor;
     try { descriptor = fs.openSync(file, 'wx', 0o600); }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const state = lockState(file);
-      const decision = typeof stale === 'function' ? stale(state) : (state.stale ? stale : 'block');
+      const expired = lockExpired(file, leaseMs, now);
+      const reclaimable = state.stale || expired;
+      const decision = typeof stale === 'function' ? stale(state, { expired }) : (reclaimable ? stale : 'block');
       if (attempt === 0 && decision === 'reclaim') {
         try { fs.unlinkSync(file); } catch { /* 并发清理：让下一轮 open 给出答案 */ }
         continue;
       }
-      const message = typeof busyMessage === 'function' ? busyMessage(state) : busyMessage || describeBusy(state);
+      const message = typeof busyMessage === 'function' ? busyMessage(state) : busyMessage || describeBusy(state, { expired, leaseMs });
       throw onBusy ? onBusy(message, state) : Object.assign(new Error(message), { code: STATE_LOCK_BUSY, lock: state });
     }
     try { fs.writeFileSync(descriptor, JSON.stringify(record)); fs.fsyncSync(descriptor); }
