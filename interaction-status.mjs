@@ -35,10 +35,13 @@ export function interactionPresence({chat={},share={},watch={},modelReady=false,
   const autoRetryCount = countOf(chat.recovery?.autoRetryCount ?? contacts.reduce((sum,item)=>sum+countOf(item.recovery?.autoRetryCount),0));
   const base = { checkedAt:new Date(now).toISOString(),selectedCount:selected.length,readyCount,pendingCount:pending.length,pendingManualCount,autoPendingCount,autoRetryCount };
   const fullScanMs = Number.isFinite(chat.fullScanSeconds) && chat.fullScanSeconds > 0 ? Math.min(120, chat.fullScanSeconds) * 1000 : 0;
-  // 真实的检查周期是"全扫间隔 + 每个会话串行读取的耗时"，不只是 fullScanMs。
-  // 原来按每会话 8 秒、上限 120 秒算：60 秒间隔、5 个会话只肯等 100 秒，
-  // 12-14 实测最老会话 97 秒，一次慢读就闪一下"消息检查延迟"。
-  const checkMaxAge = Math.max(60_000, Math.min(150_000, fullScanMs + selected.length * 12_000));
+  // 真实的检查周期不是 fullScanSeconds：五个会话是串行读的，一轮实测要三到五分钟
+  // （12-14 22:17 的 proactive.skipped 间隔 301 秒、324 秒），排在末尾的会话天然会旧上百秒。
+  // 原来按每会话 8 秒、上限 120 秒算，只肯等 100 秒，正常轮询就会被报成
+  // 「尚未及时完成许可会话检查」——这才是用户一直在看到那句话的原因之一。
+  // 现在按"一轮 + 每会话余量"的两倍半算，5 个会话给到 300 秒。
+  const roundMs = fullScanMs + selected.length * 12_000;
+  const checkMaxAge = Math.max(90_000, Math.min(600_000, Math.round(roundMs * 2.5)));
   const result = (status,online,label,reason='') => ({...base,status,online,label,reason});
   const freshAt = (value, age) => Number.isFinite(timeOf(value)) && now-timeOf(value)>=-1000 && now-timeOf(value)<age;
   const watchActive = watch.running === true && watch.worker?.alive === true && freshAt(watch.worker?.heartbeatAt, 5000);
@@ -77,7 +80,12 @@ export function interactionPresence({chat={},share={},watch={},modelReady=false,
     if (unknown || stalled) return result('attention',false,'回复暂缓','部分许可会话尚未恢复，处理状态会继续更新；未确认发送不会自动重发。');
     if (!available.length && isolated.length) return result('attention',false,'会话身份或许可未就绪','请重新读取联系人并确认许可名单；身份未通过的会话保持暂停。');
     if (available.length+isolated.length!==selected.length) return result('preparing',false,'准备中','正在核对所选会话的接收状态。');
-    if (available.some(item=>!freshAt(item.lastCheckedAt,checkMaxAge+1))) {
+    // 判"检查有没有在推进"，不看"每个会话是否都新鲜"：串行扫一轮要几分钟，
+    // 排在后面的会话本来就旧。整轮停住时所有会话一起变旧，那时才该报。
+    const checkedTimes = available.map(item => timeOf(item.lastCheckedAt)).filter(Number.isFinite);
+    const newestChecked = checkedTimes.length ? Math.max(...checkedTimes) : null;
+    const stalledSessions = available.filter(item => !freshAt(item.lastCheckedAt, checkMaxAge + 1));
+    if (!Number.isFinite(newestChecked) || !freshAt(newestChecked, checkMaxAge + 1) || stalledSessions.length) {
       const crash = recentCheckCrash(chat.events, now);
       if (crash) return result('attention',false,'消息检查出错',`上一轮在会话检查里报错停住，暂不能确认在线：${crash.message}。重启回复服务后再看。`);
       return result('attention',false,'消息检查延迟','尚未及时完成许可会话检查，暂不能确认在线。');

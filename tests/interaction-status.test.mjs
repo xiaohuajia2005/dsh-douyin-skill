@@ -25,7 +25,7 @@ const contact = (id, extra = {}) => ({
 });
 // 现场那五个会话的形态：被暂停，但 autoBacklog 还挂着重试额度，所以仍在许可会话里参与检查。
 const pausedWithBacklog = (id, reason, extra = {}) => contact(id, {
-  status: 'paused', reason, lastCheckedAt: iso(-140_000),
+  status: 'paused', reason, lastCheckedAt: iso(-200_000),
   recovery: { pendingManualCount: 0, requiresUserAction: false, autoPendingCount: 20, autoRetryCount: 20 },
   ...extra,
 });
@@ -51,8 +51,8 @@ test('P1 水位新鲜时照旧在线，页面上还是那句等待消息', () =>
 
 test('P2 水位过期但没有报错：维持"消息检查延迟"', () => {
   
-  // 只有一个许可会话时阈值是 72 秒（60 秒全扫 + 12 秒余量），取 140 秒一定过期。
-  const presence = run({ contacts: [contact('conv:a', { lastCheckedAt: iso(-140_000) })] });
+  // 只有一个许可会话时阈值是 180 秒（(60 秒全扫 + 12 秒余量) × 2.5），取 200 秒一定过期。
+  const presence = run({ contacts: [contact('conv:a', { lastCheckedAt: iso(-200_000) })] });
   assert.equal(presence.online, false);
   assert.equal(presence.label, '消息检查延迟');
   assert.equal(presence.reason, '尚未及时完成许可会话检查，暂不能确认在线。');
@@ -99,10 +99,38 @@ test('P6 十年前的报错不翻旧账：超过十分钟的异常按下不表',
 });
 
 test('P7 串行读取留出的余量：五个会话时 115 秒仍在阈值内', () => {
-  // 60 秒全扫 + 5 个会话 × 12 秒余量 = 120 秒。旧的「8 秒/会话、上限 100 秒」口径会把 115 秒
-  // 判成延迟，而 12-14 实测最老会话就到过 97 秒，正常轮询很容易擦到边。
+  // 60 秒全扫 + 5 个会话 × 12 秒余量 = 120 秒，再给一轮半的余量 → 180 秒。
+  // 旧的「8 秒/会话、上限 100 秒」口径会把正常轮询判成延迟。
   const contacts = ['a', 'b', 'c', 'd', 'e'].map(id => contact(`conv:${id}`, { lastCheckedAt: iso(-115_000) }));
   const presence = run({ contacts });
   assert.equal(presence.online, true, '115 秒还在正常周期内');
   assert.equal(presence.label, '在线 · 等待消息');
+});
+
+test('P8 现场那个 132 秒：一轮末尾才轮到的会话不算停摆', () => {
+  // 12-14 22:17 实测：五个会话在跑，最老的 2885af 到了 132 秒（扫描顺序靠前、这轮还没轮到）。
+  // 这时判定必须仍是"在线"，否则用户隔一会儿就看到一句"尚未及时完成许可会话检查"。
+  const contacts = ['a', 'b', 'c', 'd', 'e'].map(id => contact(`conv:${id}`, { lastCheckedAt: iso(-132_000) }));
+  const presence = run({ contacts });
+  assert.equal(presence.online, true, '132 秒是正常排队，不是故障');
+  assert.equal(presence.label, '在线 · 等待消息');
+});
+
+test('P9 但整轮真的停住时仍要报：五个会话都旧到 310 秒就不算在线', () => {
+  // 阈值是 300 秒（(60 秒全扫 + 5×12 秒) × 2.5）。放进来的容忍不能把故障也一起放过去。
+  const contacts = ['a', 'b', 'c', 'd', 'e'].map(id => contact(`conv:${id}`, { lastCheckedAt: iso(-310_000) }));
+  const presence = run({ contacts });
+  assert.equal(presence.online, false);
+  assert.equal(presence.label, '消息检查延迟');
+});
+
+test('P10 只有一个会话被漏掉也算异常：最新那个还新鲜，老的那个 400 秒没动', () => {
+  const contacts = [
+    contact('conv:a', { lastCheckedAt: iso(-5_000) }),
+    contact('conv:b', { lastCheckedAt: iso(-400_000) }),
+    contact('conv:c', { lastCheckedAt: iso(-4_000) }),
+  ];
+  const presence = run({ contacts });
+  assert.equal(presence.online, false, '单条会话被长期漏掉要看得见');
+  assert.equal(presence.label, '消息检查延迟');
 });
