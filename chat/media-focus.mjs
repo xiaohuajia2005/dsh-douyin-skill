@@ -12,13 +12,15 @@
 // 判不出、超长、纯图无字，一律算陪衬：宁可少聊图，也不要岔开对方正在说的事。
 
 // 直接指向这张图本身。命中就说明对方在说图（「这图」「这张照片」「表情包里」「刚发的那个」）。
-const POINT_AT = /(?:这|那|上)(?:张|幅|条)?\s*(?:图|照片|相片|表情包?|贴图|截图|动图|画面|头像)|(?:图|照片|相片|表情包?|贴图|截图|动图|画面)(?:里|上|中)|(?:刚发|刚传|刚才发)(?:的|那个)/u;
+const POINT_AT = /(?:这|那|上)(?:张|幅|条|个)?\s*(?:图|照片|相片|表情包?|贴图|截图|动图|画面|头像|视频|作品)|(?:图|照片|相片|表情包?|贴图|截图|动图|画面)(?:里|上|中)|(?:刚发|刚传|刚才发)(?:的|那个)/u;
 // 问图里是什么。只收指向图的问法，不收「你是谁」「叫什么」这类泛问。
-const ASK_CONTENT = /(?:这是谁|这谁|图上是谁|里面是谁|什么梗|啥梗|哪个角色|哪部|出处|认得吗|认识吗|认识不|认得出|像不像|猜猜这是)/u;
+const ASK_CONTENT = /(?:这是谁|这谁|图上是谁|里面是谁|[他她]是谁|那是谁|什么梗|啥梗|哪个角色|哪部|出处|认得吗|认识吗|认识不|认识\s*[？?]|认得出|像不像|猜猜这是)/u;
 // 「你看这个」「瞅瞅这张」：让看的动作必须紧跟指示词，否则「你看我今天多累」会被误判成让看图。
 const LOOK_THIS = /(?:你看|看一?下|看看|瞅瞅|瞧瞧|认一?下|认认)(?:看)?\s*(?:这|那)/u;
 // 对方把图当自己的东西摆出来：「这是我今天做的」「我拍的」。
 const DEMONSTRATE = /(?:这是我|我拍的|我做的|我画的|我写的|我养的|我买的|我家的)/u;
+// 对方在纠正你认错图（「你看不出来这是熊大啊」）。已经是关于这张图的对话了，不能当没看见。
+const CORRECT_VISUAL = /(?:看不出来|看不出)/u;
 
 const MAX_TEXT = 500;
 
@@ -40,7 +42,7 @@ export function mediaIsSubject(text) {
   if (typeof text !== 'string') return false;
   const value = text.trim();
   if (!value || value.length > MAX_TEXT) return false;
-  return POINT_AT.test(value) || ASK_CONTENT.test(value) || LOOK_THIS.test(value) || DEMONSTRATE.test(value);
+  return POINT_AT.test(value) || ASK_CONTENT.test(value) || LOOK_THIS.test(value) || DEMONSTRATE.test(value) || CORRECT_VISUAL.test(value);
 }
 
 // 陪衬时贴在这条媒体资料旁边的话。它和提示词里的语用规则是一件事的两半：
