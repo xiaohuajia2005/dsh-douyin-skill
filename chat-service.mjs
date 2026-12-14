@@ -8,6 +8,7 @@ import { SafetyGate, REDIRECT_NOTE, rejectionText } from './safety-gate.mjs?v=1'
 import { ownShareNotes } from './share-notes.mjs?v=1';
 import { receivedEventSummary } from './chat-events.mjs?v=1';
 import { followUpCandidate } from './chat/followup.mjs';
+import { splitLateArrivals, lastOutgoingAt } from './chat/late-arrival.mjs';
 import { createVisualCache } from './service/visual-cache.mjs';
 import { createMemeWiki } from './meme-wiki.mjs';
 import { asksAboutWatched, watchRecallLines } from './service/watch-log.mjs?v=1';
@@ -1958,7 +1959,12 @@ export class ChatService {
           const qualified = this.qualifiedEvidence(contact, messages), qualifiedIds = new Set([...qualified.map(item => item.message.id), ...retry.qualifiedIncoming.map(item => item.message.id)]);
           restoreEvidence = { ...restoreEvidence, qualifiedIncoming: [...(restoreEvidence?.qualifiedIncoming || []), ...qualified, ...retry.qualifiedIncoming] };
           const discovered = messages.filter((item) => !seen.has(item.id));
-          const oldHistory = discovered.filter((item) => ['baseline', 'known-old-window', 'old-history'].includes(item.arrivalClassification) && !qualifiedIds.has(item.id));
+          // 2026-12-14：窗口对齐没认出新尾巴时，对方刚发的消息会被当成加载出来的历史行丢掉，
+          // 只能等十分钟一次的补答兜底（皖江哈士奇 21:31:23 的「你好。」迟了五分多钟）。
+          // 时间戳是独立证据：晚于上次读完的时间就不是历史。判定在 chat/late-arrival.mjs。
+          const replyAnchor = lastOutgoingAt(messages);
+          const { old: oldHistory, recovered: recoveredLate } = splitLateArrivals({ messages: discovered, qualifiedIds, lastCheckedAt: mark.lastCheckedAt, since: replyAnchor ?? undefined });
+          if (recoveredLate.length) this.log('message.late_arrival_recovered', { recipientId: contact.id, messageIds: recoveredLate.map((item) => item.id), createdAt: recoveredLate.map((item) => item.nativeCreatedAt || null), since: Number.isFinite(replyAnchor) ? new Date(replyAnchor).toISOString() : null, previousCheckedAt: mark.lastCheckedAt || null, message: '窗口对齐没认出这是新消息，按时间戳救回并直接回复，不再等补答。' });
           // 2026-11-21：已读水位但一直是最后一条、且没有回复的私信，允许在时间窗内补答（默认 12 小时、最多 2 次）。
           // 2026-11-22：补答前先看一眼输入框——本人正在写这条会话就不插话，也不占补答次数。
           let catchUpItem = null;
@@ -1970,7 +1976,7 @@ export class ChatService {
               else catchUpItem = this.catchUpCandidate(contact, mark, messages);
             }
           } catch (error) { if (signal.aborted) throw error; catchUpItem = null; }
-          const restoredIds=new Set(restored.map(item=>item.id));const fresh=[...new Map([...restored,...retried,...discovered.filter(item=>!oldHistory.includes(item)&&!restoredIds.has(item.id))].map(item=>[item.id,item])).values()];
+          const restoredIds=new Set(restored.map(item=>item.id));const recoveredById=new Map(recoveredLate.map(item=>[item.id,item]));const fresh=[...new Map([...restored,...retried,...discovered.filter(item=>!oldHistory.includes(item)&&!restoredIds.has(item.id)).map(item=>recoveredById.get(item.id)??item)].map(item=>[item.id,item])).values()];
           if (catchUpItem && !fresh.some(item => item.id === catchUpItem.id)) fresh.push(catchUpItem);
           // 记下「谁把哪条作品发给了大肥鱼」，供自主分享回发前核对；失败只记事件，不影响收消息。
           // 首次扫描该会话时连页面已加载的历史卡片一起补录，升级后能挡住此前一个月内收到的作品；之后只看新消息。
@@ -1993,7 +1999,23 @@ export class ChatService {
           // 这一轮已经读到快照：上一次「在前台/未打开」之类的原因已经过期，留着会让界面一直显示被阻断。
           if (mark.status === 'ready' && !autoPendingCount(mark)) mark.reason = '';
           this.persist();
-          if (oldHistory.length) this.log('message.old_history_skipped', { recipientId: contact.id, messageIds: oldHistory.map((item) => item.id), message: '已知旧窗口或加载的历史行只更新水位，不回复。' });
+          // 只记 messageId 看不出是哪种"旧"（基线、见过的窗口、补载的历史），也看不出是窗口没对齐
+          // 还是页面没确认滚到底；下次再卡只能从头推一遍。把判定依据一起落下。
+          if (oldHistory.length) this.log('message.old_history_skipped', {
+            recipientId: contact.id,
+            messageIds: oldHistory.map((item) => item.id),
+            detail: oldHistory.map((item) => ({
+              id: item.id,
+              sender: item.sender || null,
+              classification: item.arrivalClassification || null,
+              identitySource: item.identitySource || null,
+              createdAt: item.nativeCreatedAt || item.sentAt || null,
+              order: Number.isSafeInteger(item.order) ? item.order : null,
+              latestEndVerified: item.latestEndVerified === true,
+            })),
+            previousCheckedAt: mark.lastCheckedAt || null,
+            message: '已知旧窗口或加载的历史行只更新水位，不回复。',
+          });
           if (!fresh.length) { if (await this.followUpDue(contact, mark, messages, snapshot, signal)) continue; await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue;}
           const supported=isReplyableMessage;
           const unsupported = fresh.filter((item) => item.sender === 'incoming' && !supported(item));
