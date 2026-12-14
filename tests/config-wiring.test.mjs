@@ -31,11 +31,11 @@ test('W3 表情规则在空列表时输出仍以 JSON 数组结尾', () => {
   assert.ok(out.startsWith('\n\n'), '开头必须保留 \\n\\n 引导');
 });
 
-test('W4 行为配置已冻结且 12 段齐全', () => {
+test('W4 行为配置已冻结且 13 段齐全', () => {
   const behavior = behaviorConfig();
   assert.equal(Object.isFrozen(behavior), true);
   const keys = Object.keys(behavior.chat.promptParagraphs);
-  assert.equal(keys.length, 12);
+  assert.equal(keys.length, 13);
   assert.ok(keys.every(key => typeof behavior.chat.promptParagraphs[key] === 'string' && behavior.chat.promptParagraphs[key].length > 0));
   assert.equal(typeof behavior.emoji.guidance, 'string');
 });

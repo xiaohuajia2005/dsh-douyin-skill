@@ -9,7 +9,7 @@ import { behaviorConfig } from '../config/loader.mjs';
 // 段落顺序是提示词语义的一部分，显式声明而不是依赖 JSON 键序。
 const PARAGRAPH_ORDER = [
   'boundary', 'personaCard', 'personaCardRole', 'languageStyle', 'rhythm',
-  'mediaReaction', 'multiPart', 'metadataScope', 'realWorldActions',
+  'mediaReaction', 'emojiPragmatics', 'multiPart', 'metadataScope', 'realWorldActions',
   'noFalseStatus', 'promptInjection', 'outputContract',
 ];
 

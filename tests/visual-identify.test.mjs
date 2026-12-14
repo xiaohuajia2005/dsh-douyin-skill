@@ -285,6 +285,18 @@ test('V4 聊天提示词写明：图要不要聊，看对方有没有点明', ()
   assert.ok(prompt.includes('就就着画面回应'), '对方让看时仍要能聊图，不能一刀切成不聊');
 });
 
+test('V6 表情轮：资料里带它在对话里的作用，系统里带"跟人不跟图"的硬规则', async () => {
+  const { agent, calls } = agentWith({ reply: '哈哈行' });
+  await agent.reply({ messages: [emojiMessage('m1')], mediaObservations: [emojiObservation('m1')] });
+  assert.ok(calls[0].system.includes('跟人不跟图'), '硬规则要进本轮 system');
+  assert.ok(calls[0].system.includes('图的细节最多顺带一句'));
+  const mediaPart = calls[0].messages.find(item => Array.isArray(item.content)).content
+    .find(item => typeof item.text === 'string' && item.text.includes('"messageId"'));
+  assert.ok(mediaPart.text.includes('"emojiReading"'), '表情包要给作用，不只给画面');
+  assert.ok(mediaPart.text.includes('"carry"'), '要带接话该往哪儿落的说明');
+  assert.ok(!mediaPart.text.includes('"角色"'), '不能把作用写成要点名的专名');
+});
+
 test('V5 没点明让看的照片：不跑识别遍，资料里标明只是陪衬', async () => {
   const { agent, calls } = agentWith({ reply: '早点睡吧' });
   const tired = { id: 'm1', sender: 'incoming', text: '今天好累', media: { type: 'image', images: [], understandingScope: 'single-message-image-resource' } };

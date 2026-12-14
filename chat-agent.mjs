@@ -10,6 +10,7 @@ import { createWebLookup, sanitizeSearchQuery, formatLookupEvidence } from './se
 import { buildDayDigestPrompts, normalizeDigestReply } from './service/day-digest.mjs?v=1';
 import { followUpGuard } from './chat/followup.mjs';
 import { mediaFocusOf, AMBIENT_MEDIA_RULE } from './chat/media-focus.mjs?v=1';
+import { readEmoji } from './chat/emoji-reading.mjs?v=1';
 
 // 模型认不出具体专名时会先只吐这一行；查到资料后带上去重答一轮。
 const SEARCH_MARKER = /\[\[DY_SEARCH:([^\]\r\n]{1,80})\]\]/u;
@@ -454,7 +455,7 @@ export class ChatAgent {
       } else if(observation.transcription) {
         if(message.media?.type!=='voice' || observation.media?.type!=='voice' || observation.understandingScope!=='single-message-audio-transcription' || observation.transcription.backend!=='local-whisper' || typeof observation.transcription.text!=='string' || !observation.transcription.text.trim() || observation.transcription.text.length>16_000 || observation.frames?.length) throw new Error('语音转写缺少当前消息的本地识别证据，未回复。');
         parts.push({type:'text',text:redact(JSON.stringify({messageId:observation.messageId,media:{type:'voice'},transcription:{text:observation.transcription.text,backend:'local-whisper',interval:observation.transcription.interval},understandingScope:observation.understandingScope,note:'这是指定语音消息的本地自动转写，可能识别有误；不能据此声称理解音乐或环境声。'}),[this.config.apiKey])});
-      } else parts.push({type:'text',text:redact(JSON.stringify({ ...mediaReplySummary(observation), focus:mediaFocus, ...(mediaFocus==='ambient' ? { readingRule:AMBIENT_MEDIA_RULE } : {}), ...(observation.origin === 'quoted-reference' ? { quoted: true, quotedFrom: observation.quotedFrom || null } : {}) }),[this.config.apiKey])});
+      } else parts.push({type:'text',text:redact(JSON.stringify({ ...mediaReplySummary(observation), focus:mediaFocus, ...(mediaFocus==='ambient' ? { readingRule:AMBIENT_MEDIA_RULE } : {}), ...(observation.media?.type==='emoji' ? { emojiReading:readEmoji({ observation, messages }) } : {}), ...(observation.origin === 'quoted-reference' ? { quoted: true, quotedFrom: observation.quotedFrom || null } : {}) }),[this.config.apiKey])});
       // 视频最多 16 帧，交给分镜打包成一张图；单帧仍按原图校验。
       const rawFrames=Array.isArray(observation.frames)?observation.frames:[];
       if(rawFrames.length>16) throw new Error('私信采样画面超过 16 帧上限。');

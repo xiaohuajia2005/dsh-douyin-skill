@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "note": "两起现场回归：表情包被当成话题点评。text 保留 state/chat-events.jsonl 里的原话，label 取自当时的识别结果。",
+  "cases": [
+    {
+      "id": "night-owl",
+      "note": "12-14 皖江哈士奇：我上一句在劝别熬夜，对方说还在弄数据，然后一个困猫。旧回复「这猫眼睛都快睁不开了，还嘴硬说不熬夜呢」——「不熬夜」是它自己补的，前面没人说过。",
+      "messages": [
+        { "sender": "outgoing", "text": "这么晚还在弄啊，早点睡，别熬夜了" },
+        { "sender": "incoming", "text": "还在数据准备阶段" }
+      ],
+      "observation": { "mediaType": "emoji", "label": "困猫", "text": "" },
+      "expectRole": "contrast",
+      "expectIntent": ["嘴硬", "反差"],
+      "expectCarry": ["维持上一轮", "最多顺带一句", "不描述它的样子"]
+    },
+    {
+      "id": "spark-fire",
+      "note": "12-14 谢太傅：对方发抖音续火花的小火苗，旧链路把它识别成「火焰图标」并「核实」通过，回复「这小火苗怪可爱的，烤鱼还是煮鱼呀」，对方回「？」「啥？」。",
+      "messages": [],
+      "observation": { "mediaType": "emoji", "label": "火焰图标", "text": "" },
+      "expectRole": "spark",
+      "expectIntent": ["续火花", "不是一句有内容的话"],
+      "expectCarry": ["最多顺带一句"]
+    }
+  ]
+}
