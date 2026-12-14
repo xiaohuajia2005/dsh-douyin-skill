@@ -53,6 +53,7 @@
     "autonomous-comments.mjs",
     "autonomous-share.mjs",
     "autonomous-watch.mjs",
+    "archive-stale-backlog.mjs",
     "inbound-shares.mjs",
     "browser-host.mjs",
     "browser-launcher.mjs",

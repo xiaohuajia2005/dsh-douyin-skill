@@ -10,7 +10,10 @@
 // ============================================================
 import { messageContent, messageFingerprint } from './fingerprint.mjs';
 
-export const isOpenBacklogRecord = record => Boolean(record && !record.handledByUserAt && record.autoHandled !== true && !record.autoHandledAt);
+// staleArchivedAt：过期归档。这些待答的目标消息早就不在页面窗口里，映射证据永远
+// 拿不到，留着只会把重试额度耗光、把整条会话拖进"人工核对，六小时后再试"
+// （2026-12-14 五个会话同时 retryCount=20）。归档只改这一条标记，记录和审计都还在。
+export const isOpenBacklogRecord = record => Boolean(record && !record.handledByUserAt && record.autoHandled !== true && !record.autoHandledAt && !record.staleArchivedAt);
 const nativeArrivalSource = 'bound-native-after-observed-baseline-v1';
 const plainNativeIncoming = message => message?.sender === 'incoming' && (!message.direction || message.direction === 'incoming') && message.kind === 'text' && !message.media && !message.reference && message.identitySource === 'dom-message-id' && message.nativeServerMessageBound === true && typeof message.text === 'string' && message.text.trim() && Number.isFinite(Date.parse(message.nativeCreatedAt));
 export function validBacklogQualification(record, item, current) {
