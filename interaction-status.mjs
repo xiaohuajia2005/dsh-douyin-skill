@@ -35,7 +35,10 @@ export function interactionPresence({chat={},share={},watch={},modelReady=false,
   const autoRetryCount = countOf(chat.recovery?.autoRetryCount ?? contacts.reduce((sum,item)=>sum+countOf(item.recovery?.autoRetryCount),0));
   const base = { checkedAt:new Date(now).toISOString(),selectedCount:selected.length,readyCount,pendingCount:pending.length,pendingManualCount,autoPendingCount,autoRetryCount };
   const fullScanMs = Number.isFinite(chat.fullScanSeconds) && chat.fullScanSeconds > 0 ? Math.min(120, chat.fullScanSeconds) * 1000 : 0;
-  const checkMaxAge = Math.max(45_000, Math.min(120_000, fullScanMs + selected.length * 8000));
+  // 真实的检查周期是"全扫间隔 + 每个会话串行读取的耗时"，不只是 fullScanMs。
+  // 原来按每会话 8 秒、上限 120 秒算：60 秒间隔、5 个会话只肯等 100 秒，
+  // 12-14 实测最老会话 97 秒，一次慢读就闪一下"消息检查延迟"。
+  const checkMaxAge = Math.max(60_000, Math.min(150_000, fullScanMs + selected.length * 12_000));
   const result = (status,online,label,reason='') => ({...base,status,online,label,reason});
   const freshAt = (value, age) => Number.isFinite(timeOf(value)) && now-timeOf(value)>=-1000 && now-timeOf(value)<age;
   const watchActive = watch.running === true && watch.worker?.alive === true && freshAt(watch.worker?.heartbeatAt, 5000);
