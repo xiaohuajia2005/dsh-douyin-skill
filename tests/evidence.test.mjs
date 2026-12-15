@@ -246,6 +246,24 @@ test('C6 新增消息缺 nativeId 与可靠序号 → ambiguous-new，无回复�
   assert.equal(identified[2].eligibleForReply, false);
 });
 
+test('C7 未落定的发出消息不进入身份历史，确认后仍可按 new-tail 回读', () => {
+  const tracker = new MessageIdentityTracker();
+  const outRow = (nativeId, order, text, extra = {}) => ({
+    id: `dom-${order}`, nativeId, order, orderMode: 'relative',
+    sender: 'outgoing', direction: 'outgoing', kind: 'text', text,
+    latestEndVerified: true, ...extra,
+  });
+  const w1 = [relRow('n1', 0, '你好'), relRow('n2', 1, '在忙什么')];
+  tracker.identify('c-out', w1);
+  const unsettled = tracker.identify('c-out', [...w1, outRow('n3', 2, '回复内容', { serverConfirmed: false })]);
+  assert.equal(unsettled[2].arrivalClassification, 'new-tail');
+  const pending = tracker.identify('c-out', [...w1, outRow('n3', 2, '回复内容', { pending: true })]);
+  assert.equal(pending[2].arrivalClassification, 'new-tail');
+  const settled = tracker.identify('c-out', [...w1, outRow('n3', 2, '回复内容', { serverConfirmed: true })]);
+  assert.equal(settled[2].arrivalClassification, 'new-tail');
+  assert.equal(settled[2].serverConfirmed, true);
+});
+
 // ============================================================
 // D. 准入边界：isReplyableMessage
 // ============================================================

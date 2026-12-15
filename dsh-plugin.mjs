@@ -1,4 +1,4 @@
-import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=19';
+import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=20';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimePaths } from './runtime-paths.mjs';

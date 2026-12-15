@@ -109,3 +109,10 @@ export function buildGreetMessages(messages, { now, maxAgeHours = GREET_CONTEXT_
   const last = list.at(-1);
   return [{ ...last, text: '', media: undefined, reference: undefined }];
 }
+
+// 平台自己的系统提示（例如「我们已互相关注，可以开始聊天了」）不是对方说的话。
+// 不识别它的话，新好友会被当成「对方还有话没回」：问候让给补答，补答又接不住
+// 系统提示，结果要一直等到 12 小时补答窗口过去才收到第一句问候。
+export function isPlatformNotice(text) {
+  return /我们已互相关注|已互相关注|可以开始聊天了/.test(String(text ?? ''));
+}

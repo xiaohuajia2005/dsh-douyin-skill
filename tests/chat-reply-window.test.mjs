@@ -27,8 +27,8 @@ test('从最早一条待回消息往前保留少量上文', () => {
     msg('i1', 'incoming'), msg('i2', 'incoming'), msg('i3', 'incoming'),
   ];
   const window = replyContentWindow(messages, ['i1', 'i2', 'i3']);
-  // 最早待回消息下标是 11，往前留 8 条，从 old3 开始。
-  assert.equal(window[0].id, 'old3');
+  // 最早待回消息下标是 11，往前留 REPLY_WINDOW.before 条。
+  assert.equal(window[0].id, `old${11 - REPLY_WINDOW.before}`);
   assert.deepEqual(window.slice(-3).map(item => item.id), ['i1', 'i2', 'i3']);
 });
 

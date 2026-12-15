@@ -26,7 +26,7 @@ import { buildReplyTiming } from './service/reply-timing.mjs';
 import { createShutdownBudget } from './service/shutdown-budget.mjs';
 import { shutdownAbortError, markBrowserGone, isRecoverableStart } from './service/browser-session.mjs';
 import { recentOutgoingTexts, repeatedTexts, repeatSkipStep, repeatGaveUp } from './service/proactive-repeat.mjs';
-import { greetEligibility, buildGreetMessages, describeGreetSkip } from './service/proactive-context.mjs';
+import { greetEligibility, buildGreetMessages, describeGreetSkip, isPlatformNotice } from './service/proactive-context.mjs';
 import { digestRoot, digestDay, readTailLines, collectDayTranscript, normalizeDigestReply, writeDayDigest, readDayDigest, recentDigestLines } from './service/day-digest.mjs?v=1';
 import { greetAuditDue, buildGreetAudit, describeGreetAudit, GREET_AUDIT_FILE } from './service/greet-audit.mjs';
 import { localDay, localStamp } from './service/event-time.mjs';
@@ -90,6 +90,62 @@ function recentEvents(file) {
 function maintenanceActive(stateDir){try{const value=load(path.join(stateDir,'friend-interactions-policy.json'),{version:1,enabled:true});return value?.version===1&&value.enabled===true&&fs.existsSync(path.join(stateDir,'friend-interactions-settings.guard'));}catch{return false;}}
 function revokeError(stateDir,phase){const maintenance=maintenanceActive(stateDir);return Object.assign(new Error(maintenance?'正在维护好友名单，发送已暂缓。':'好友互动开关或回复许可已撤回，未继续发送。'),{code:maintenance?'CHAT_MAINTENANCE_REVOKED':'CHAT_INTERACTIONS_REVOKED',safeBeforeDispatch:phase==='prepare'});}
 function allowMaintenanceRecovery(pending){if(pending?.recoveryEvidence?.beforeDispatch===true){pending.restartAllowed=true;pending.recoveryExpiresAt??=Date.now()+5*60_000;}}
+
+// 2026-12-12 douyin-wiki 影子模式：只做空闲检测并落事件文件，不调 LLM、不发送、不改回复链路。
+// 目的：跑几天统计 ready/duplicate 分布，再决定要不要自动调 douyin_wiki_session。
+function wikiShadowConfig() {
+  const enabled = process.env.DOUYIN_WIKI_SHADOW !== '0';
+  const root = process.env.DOUYIN_WIKI_ROOT || path.join(process.env.USERPROFILE || '', '.dsh', 'douyin-wiki');
+  const idleMs = Number(process.env.DOUYIN_WIKI_SHADOW_IDLE_MS) || 5 * 60_000;
+  return { enabled, root, idleMs };
+}
+
+export function writeWikiShadowRecord(stateDir, contact, messages, now = Date.now()) {
+  const cfg = wikiShadowConfig();
+  if (!cfg.enabled) return null;
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) return null;
+  const stampOf = (item) => {
+    const stamp = Date.parse(item?.timestamp ?? item?.createdAt ?? item?.time ?? '');
+    return Number.isFinite(stamp) ? stamp : null;
+  };
+  const stamps = list.map(stampOf).filter((stamp) => stamp !== null);
+  if (!stamps.length) return null;
+  const lastMs = Math.max(...stamps);
+  const idleMs = now - lastMs;
+  if (idleMs < cfg.idleMs) return null;
+  const recipientId = String(contact?.id ?? '');
+  if (!recipientId) return null;
+  const stateFile = path.join(stateDir, 'wiki-shadow.json');
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}; } catch {}
+  const bucket = Math.floor((lastMs + 8 * 3600_000) / (30 * 60_000));
+  const key = `${lastMs}:${bucket}`;
+  if (state[recipientId] === key) return null;
+  const textChars = list.reduce((sum, item) => sum + String(item?.text ?? '').trim().length, 0);
+  const mediaCount = list.filter((item) => item?.media && (item.media.videoId || item.media.type)).length;
+  const record = {
+    version: 1,
+    recipientId,
+    name: String(contact?.name ?? contact?.displayName ?? ''),
+    idleMs,
+    messageCount: list.length,
+    mediaCount,
+    textChars,
+    firstAt: new Date(Math.min(...stamps)).toISOString(),
+    lastAt: new Date(lastMs).toISOString(),
+    observedAt: new Date(now).toISOString(),
+    candidate: list.length >= 6 && textChars >= 120,
+  };
+  const day = new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+  const dir = path.join(cfg.root, '.state', 'shadow', day);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${recipientId.replace(/[^a-zA-Z0-9_-]+/g, '_')}.json`), JSON.stringify(record, null, 2));
+  state[recipientId] = key;
+  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  return record;
+}
+
 function archivePending(mark,pending,reason,{handledByUserAt}={}) {
   if(!pending)return;
   mark.unanswered||=[];const archiveKey=JSON.stringify([pending.phase,pending.incoming||[]]);const existing=mark.unanswered.find(item=>item.archiveKey===archiveKey&&!item.handledByUserAt);if(existing){if(handledByUserAt)existing.handledByUserAt=handledByUserAt;return;}
@@ -136,6 +192,10 @@ export class ChatService {
     this.proactiveSkipNoted = new Map();
     this.lockFile = path.join(stateDir, 'chat-loop.lock'); this.stopFile = path.join(stateDir, 'chat-stop.request.json'); this.guardFile = path.join(stateDir, 'chat-control.guard');
     this.policy = validatePolicy(load(this.policyFile, basePolicy()));
+    // 内容安全守门人：只判风险，不改正文。判定在调用生成模型之前完成，
+    // 因为 low_risk 的处理方式是"不顺着聊、自然转移"，必须在下笔前就把方向改掉。
+    // 判定通道跟主模型走同一条：DSH 里 apiKey 为空，直连 HTTP 必然失败，只能复用宿主注入的提供器。
+    this.safety = new SafetyGate({ stateDir, config, provider: typeof agent.replyProvider === 'function' ? agent.replyProvider : undefined, log: (type, detail) => this.log(type, detail) });
     this.watermarks = load(this.watermarkFile, { version: 1, contacts: {}, days: {} });
     this.running = false; this.busy = false; this.timer = null; this.abort = null; this.starting = null; this.runId = null; this.heartbeat = null; this.ownershipLost = false;
     this.pollRequested = false; this.pollScheduled = null; this.incomingPriority = new Set(); this.incomingUnsubscribe = null; this.notificationsTask = null; this.notificationCleanup = null; this.lastFullScanAt = 0; this.unreadProbeUnavailable = false; this.pollCursor = 0;
@@ -192,10 +252,6 @@ export class ChatService {
     return result;
   }
   queueSuperseded(contact, mark, incoming, messages) {
-    // 内容安全守门人：只判风险，不改正文。判定在调用生成模型之前完成，
-    // 因为 low_risk 的处理方式是"不顺着聊、自然转移"，必须在下笔前就把方向改掉。
-    // 判定通道跟主模型走同一条：DSH 里 apiKey 为空，直连 HTTP 必然失败，只能复用宿主注入的提供器。
-    this.safety = new SafetyGate({ stateDir, config, provider: typeof agent.replyProvider === 'function' ? agent.replyProvider : undefined, log: (type, detail) => this.log(type, detail) });
     this.rememberReplyQualifications(contact, messages);
     const prior = mark.pending?.recoveryEvidence;
     const qualified = this.qualifiedEvidence(contact, messages), ids = new Set([...incoming.map(item => item.id), ...qualified.map(item => item.message.id)]);
@@ -853,6 +909,8 @@ export class ChatService {
     if (provider !== undefined && typeof provider !== 'function') throw new TypeError('私信回复提供器必须是本机函数。');
     if (this.running || this.starting || this.busy) throw new Error('请先停止私信自动回复，再修改回复提供器。');
     this.agent.replyProvider = provider;
+    // 守门人复用同一条通道：宿主在启动前才把提供器注入进来，构造时往往还没有。
+    if (this.safety) { this.safety.provider = provider; this.safety.noChannelNoted = false; }
   }
   notifyIncoming(recipientId) {
     if (recipientId !== undefined && !this.policy.allowlist.some(contact => contact.id === recipientId)) return false;
@@ -909,8 +967,6 @@ export class ChatService {
   async begin(schedule, externalSignal) {
     this.clearReplyQualifications();
     if(!readFriendInteractionsEnabled(this.stateDir))throw new Error('好友互动总开关已关闭，未启动私信回复。');
-    // 守门人复用同一条通道：宿主在启动前才把提供器注入进来，构造时往往还没有。
-    if (this.safety) { this.safety.provider = provider; this.safety.noChannelNoted = false; }
     if (!this.config?.apiKey && typeof this.agent.replyProvider !== 'function') throw new Error('没有找到 DeepSeek API Key。');
     this.acquire();
     this.policy = validatePolicy(load(this.policyFile, this.policy));
@@ -1060,6 +1116,9 @@ export class ChatService {
       if (mark.recoveryQueue) archivePending(mark, mark.recoveryQueue, '用户明确核对后结束恢复队列，不自动补发。', { handledByUserAt: at });
       delete mark.pending; delete mark.recoveryQueue; delete mark.retry; this.clearReplyQualifications();
       delete mark.identityReviewRequired; mark.status = 'ready'; mark.reason = '';
+      // 守门人的暂停记在它自己的状态文件里，只清 mark 不够：轮询靠 safety.pausedUntil 过滤，
+      // 不清这里的话用户点了恢复也照样不回。冷却也一起清，否则下一轮立刻重判、再冻回去。
+      if (mark.safetyPaused) { this.safety.release(id); delete mark.safetyPaused; }
       this.persist();
     }
     this.log('contact.manually_resolved', { recipientId: id, message: mark ? '用户确认已核对发送结果；立即恢复这条会话的自动回复，不重发旧消息。' : '用户清掉了暂停标记；这条会话还没有水位，下次检查时按新基线处理。' });
@@ -1116,9 +1175,6 @@ export class ChatService {
     const stopRequest = load(this.stopFile, null);
     for (const record of mark.unanswered || []) {
       const evidence = qualifyNativeUnanswered(record, mark, messages, snapshot, contact, stopRequest);
-      // 守门人的暂停记在它自己的状态文件里，只清 mark 不够：轮询靠 safety.pausedUntil 过滤，
-      // 不清这里的话用户点了恢复也照样不回。冷却也一起清，否则下一轮立刻重判、再冻回去。
-      if (mark.safetyPaused) { this.safety.release(id); delete mark.safetyPaused; }
       if (evidence) { record.recoveryEvidence = evidence; mark.autoBacklog = null; this.log('backlog.native_arrival_qualified', { recipientId: contact.id, count: 1 }); }
     }
   }
@@ -1343,17 +1399,17 @@ export class ChatService {
   memoryContextFor(contactId, messages = []) {
     try {
       const query = messages.filter(message => message.sender === 'incoming').slice(-6).map(message => message.text || message.media?.summary || '').join(' ').slice(0, 1200);
-      const context = this.memory.contextFor(contactId, query, { limit: 12 });
+      const context = this.memory.contextFor(contactId, query, { limit: 8 });
       let summary = '', owner = '';
       try {
         const record = this.memory.contact(contactId);
-        if (typeof record?.summary === 'string') summary = record.summary.trim().slice(0, 400);
+        // 2026-12-10：summary 与 context 前 8 条 facts 内容重复，去重后不再单独注入。\n        if (typeof record?.summary === 'string' && !context.includes(record.summary.trim().slice(0, 40))) summary = record.summary.trim().slice(0, 400);
         if (typeof record?.name === 'string' && record.name.trim()) owner = `以下记忆只属于和「${record.name.trim()}」的往来，不要把别的好友的事混进来`;
       } catch { /* 摘要读不到就只给事实 */ }
-      // 昨天/前天的日报：这是回答「昨天聊了啥」的唯一来源，短期窗口根本到不了昨天。
-      const digest = this.digestContextFor(contactId);
       const snapshot = this.agent?.personaMemory?.snapshot?.();
       const interests = (snapshot?.interests || []).filter(item => item.signal === 'like').slice(0, 5).map(item => String(item.topic || '').slice(0, 40)).filter(Boolean);
+      // 昨天/前天的日报：这是回答「昨天聊了啥」的唯一来源，短期窗口根本到不了昨天。
+      const digest = this.digestContextFor(contactId);
       return [
         owner,
         digest,
@@ -1597,12 +1653,23 @@ export class ChatService {
     }
     return targets;
   }
+  // 2026-12-14：发送失败后的复盘入口。只取建议；任何异常都按「不重试」处理。
+  async triageProactiveFailure(recipientId, kind, result, signal) {
+    if (typeof this.agent?.triageProactiveFailure !== 'function') return { action: null, reason: '当前模型代理不支持失败复盘。', source: 'unsupported' };
+    try {
+      return await this.agent.triageProactiveFailure({ failureCode: result?.failureCode || null, failureDetail: result?.failureDetail || result?.reason || null, guard: result?.guardDiagnostic || null, signal });
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { action: null, reason: '失败复盘未完成。', source: 'error' };
+    }
+  }
+
   async runProactiveChat(signal) {
     const now = Date.now();
     if (now - this.lastProactiveCheckAt < 300_000) return;
     this.lastProactiveCheckAt = now;
     if (!this.running || signal.aborted) return;
-    const defaults = { version: 1, enabled: true, perContactPerDay: 1, quietStartHour: 23, quietEndHour: 8, minIdleHours: 2, maxMessages: 2, minGapMinutes: 20 };
+    const defaults = { version: 1, enabled: true, perContactPerDay: 1, quietStartHour: 23, quietEndHour: 8, minIdleHours: 2, maxMessages: 2, minGapMinutes: 20, failureCooldownMinutes: 20, failureTriage: true };
     const cfg = { ...defaults, ...(load(this.proactiveFile, defaults) || {}) };
     if (cfg.version !== 1 || cfg.enabled !== true) return;
     if (!readFriendInteractionsEnabled(this.stateDir)) return;
@@ -1615,6 +1682,7 @@ export class ChatService {
     if (!state || state.version !== 1 || typeof state.contacts !== 'object') return;
     if (state.lastSentAt && now - Date.parse(state.lastSentAt) < Math.max(1, cfg.minGapMinutes) * 60_000) return;
     if (!state.repeats || typeof state.repeats !== 'object') state.repeats = {};
+    if (!state.failures || typeof state.failures !== 'object') state.failures = {};
     // 补答窗口与 catch-up 用同一份配置：问候让路的时长必须与补答负责的时长严丝合缝，
     // 否则中间会留下谁都不管的缝（四文鱼就是这样静默了三天的）。
     const catchUpCfg = load(path.join(this.stateDir, 'chat-catchup.json'), { version: 1, maxAgeHours: 12 });
@@ -1625,6 +1693,13 @@ export class ChatService {
       if (contact.identityVerified !== true) continue;
       // 今天这一位已经因为逐字复读放弃过：不再读会话、不再调模型，直接放到明天。
       if (repeatGaveUp(state.repeats[contact.id], day)) continue;
+      // 刚失败过的好友先冷却一会儿：它若一直失败又一直是最旧候选，后面的人永远轮不到
+      // （2026-12-14 皖江哈士奇连续 9 次失败、四文鱼一次没被尝试，就是这种饿死）。
+      const failed = state.failures[contact.id];
+      if (failed && failed.day === day) {
+        const failedAt = Date.parse(failed.at || '');
+        if (Number.isFinite(failedAt) && now - failedAt < Math.max(1, Number(cfg.failureCooldownMinutes) || 20) * 60_000) continue;
+      }
       const record = state.contacts[contact.id];
       if (record && record.day === day && Number(record.count) >= Math.max(1, cfg.perContactPerDay)) continue;
       const mark = this.watermarks.contacts?.[contact.id];
@@ -1638,7 +1713,9 @@ export class ChatService {
       // 问候前先认最后一条是谁发的：对方还有话没回时归补答管，问候不抢，
       // 否则问候会退化成"隔了一小时才回对方上一句"。
       const lastAt = last.sentAt || last.timestamp;
-      const eligibility = greetEligibility({ sender: last.sender, at: lastAt, now, minIdleHours: cfg.minIdleHours, catchUpMaxAgeHours: catchUpHours });
+      // 平台互关提示不是对方的话：当作「最后一条是自己发的」，别让它占住补答窗口。
+      const platformNotice = last.sender === 'incoming' && isPlatformNotice(last.text);
+      const eligibility = greetEligibility({ sender: platformNotice ? 'outgoing' : last.sender, at: lastAt, now, minIdleHours: cfg.minIdleHours, catchUpMaxAgeHours: catchUpHours });
       if (!eligibility.ok) { this.noteProactiveSkip(contact.id, describeGreetSkip(eligibility, { sender: last.sender, stamp: localStamp(lastAt), precision: last.dateEvidence?.precision })); continue; }
       // stale-incoming：对方最后一条已超补答窗口。不再等回音，改为换话题重新开口。
       candidates.push({ contact, messages, lastAt: Date.parse(last.sentAt || last.timestamp || '') || 0, staleIncoming: eligibility.code === 'stale-incoming' });
@@ -1698,7 +1775,28 @@ export class ChatService {
       signal.throwIfAborted();
       const result = await this.browser.sendMessage(target.contact.id, text, { allowed: true, expectedContact: target.contact, weak: true, backgroundOnly: true });
       if (result?.confirmed !== true) {
-        this.log('proactive.unconfirmed', { recipientId: target.contact.id, kind: proactiveKind, failureCode: result?.failureCode || null, reason: result?.reason ? redact(result.reason, [this.config?.apiKey]).slice(0, 300) : null });
+        this.log('proactive.unconfirmed', {
+          recipientId: target.contact.id,
+          kind: proactiveKind,
+          failureCode: result?.failureCode || null,
+          failureDetail: result?.failureDetail ? redact(result.failureDetail, [this.config?.apiKey]).slice(0, 300) : null,
+          // 水位差异必须落盘：只留失败码的话，分不清是「真来了新消息」还是「列表重排」。
+          guardDiagnostic: result?.guardDiagnostic ?? null,
+          reason: result?.reason ? redact(result.reason, [this.config?.apiKey]).slice(0, 300) : null,
+        });
+        // 2026-12-14：先让复盘员判一次「现在重试 / 交给下一轮 / 人工」。它只给建议；
+        // 重发仍走 sendMessage 的身份、草稿与水位核对，失败就照常记冷却。
+        const triage = cfg.failureTriage === false ? null : await this.triageProactiveFailure(target.contact.id, proactiveKind, result, signal);
+        if (triage) this.log('proactive.failure_triaged', { recipientId: target.contact.id, failureCode: result?.failureCode || null, action: triage.action || null, reason: triage.reason || null, source: triage.source || null });
+        if (triage?.action === 'retry-now') {
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          const retry = await this.browser.sendMessage(target.contact.id, text, { allowed: true, expectedContact: target.contact, weak: true, backgroundOnly: true });
+          this.log(retry?.confirmed === true ? 'proactive.triage_retry_sent' : 'proactive.triage_retry_failed', { recipientId: target.contact.id, failureCode: retry?.failureCode || null });
+          if (retry?.confirmed === true) { sent.push({ text, messageId: retry.messageId }); continue; }
+        }
+        const previousFailures = state.failures[target.contact.id]?.day === day ? Number(state.failures[target.contact.id]?.count) || 0 : 0;
+        state.failures[target.contact.id] = { day, count: previousFailures + 1, at: new Date().toISOString(), failureCode: result?.failureCode || null, triageAction: triage?.action || null };
+        save(this.proactiveStateFile, state);
         break;
       }
       sent.push({ text, messageId: result.messageId });
@@ -1710,6 +1808,7 @@ export class ChatService {
       } catch { /* 表情失败不影响已发出的主动文字。 */ }
     }
     if (!sent.length) return;
+    delete state.failures[target.contact.id];
     state.lastSentAt = new Date().toISOString();
     const previous = state.contacts[target.contact.id]?.day === day ? Number(state.contacts[target.contact.id]?.count) || 0 : 0;
     state.contacts[target.contact.id] = { day, count: previous + 1, lastSentAt: state.lastSentAt };
@@ -1724,7 +1823,7 @@ export class ChatService {
     const record = this.greetAuditRecord ?? (this.greetAuditRecord = load(this.greetAuditFile, null));
     const due = greetAuditDue({ now, record });
     if (!due.due) return null;
-    const defaults = { version: 1, enabled: true, perContactPerDay: 1, quietStartHour: 23, quietEndHour: 8, minIdleHours: 2, maxMessages: 2, minGapMinutes: 20 };
+    const defaults = { version: 1, enabled: true, perContactPerDay: 1, quietStartHour: 23, quietEndHour: 8, minIdleHours: 2, maxMessages: 2, minGapMinutes: 20, failureCooldownMinutes: 20, failureTriage: true };
     const cfg = { ...defaults, ...(load(this.proactiveFile, defaults) || {}) };
     const quietAt = Number(cfg.quietStartHour) > Number(cfg.quietEndHour)
       ? (due.hour >= Number(cfg.quietStartHour) || due.hour < Number(cfg.quietEndHour))
@@ -1928,6 +2027,14 @@ export class ChatService {
         this.incomingPriority.delete(contact.id);
         signal.throwIfAborted(); this.assertOwned(); const mark = this.watermarks.contacts[contact.id];
         if(!mark)continue;
+        // 安全暂停兜底：poll 开头已经把这些会话过滤掉了，这里再挡一次，防止其它入口
+        // （恢复请求、补答回读）绕过暂停。到期就解除，回到正常判定。
+        const safetyUntil = Date.parse(mark.safetyPaused?.until || '');
+        if (Number.isFinite(safetyUntil)) {
+          if (safetyUntil > Date.now()) continue;
+          delete mark.safetyPaused; if (mark.status === 'paused' && /^内容风险命中/.test(mark.reason || '')) { mark.status = 'ready'; mark.reason = ''; }
+          this.persist(); this.log('safety.pause_cleared', { recipientId: contact.id });
+        }
         if(['inflight','delivery-uncertain'].includes(mark.status)&&mark.pending){archivePending(mark,mark.pending,'发送不明保留原审计，自动读回，不重复发送。');delete mark.pending;mark.status='ready';this.persist();}
         if(mark.status==='paused'){
           if(mark.identityReviewRequired&&Date.now()<(Date.parse(mark.autoBacklog?.nextRetryAt)||0))continue;
@@ -1948,7 +2055,7 @@ export class ChatService {
           const verified = verifiedAuthorizedContact(contact, snapshot.contact);
           assertConversationSnapshot(verified, snapshot);
           contact = this.refreshAuthorizedContact(contact, verified);delete mark.identityReviewRequired;delete mark.accountActionRequired;
-          const messages = messagesOf(snapshot);this.rememberReplyQualifications(contact, messages);let restored=[],restoreEvidence;
+          const messages = messagesOf(snapshot);this.rememberReplyQualifications(contact, messages);try { writeWikiShadowRecord(this.stateDir, contact, messages); } catch (error) { this.log('wiki.shadow.error', { recipientId: contact.id, message: String(error?.message || error).slice(0, 160) }); }let restored=[],restoreEvidence;
           this.qualifyNativeBacklog(contact, mark, snapshot, messages);
           if(mark.recoveryQueue){restoreEvidence=mark.recoveryQueue.recoveryEvidence;restored=recoverableIncoming(mark.recoveryQueue,contact,messages,load(this.stopFile,null))||[];if(!restored.length)archivePending(mark,mark.recoveryQueue,'维护恢复前消息、会话或停止许可已经变化，未补发旧待答。');delete mark.recoveryQueue;this.persist();}
           if (hasStableConversationIdentity(contact) && mark.pending && mark.pending.phase !== 'handled-by-user' && (!matchesAuthorizedContact(mark.pending.recoveryEvidence?.contact, contact) || !matchesAuthorizedContact(contact, mark.pending.recoveryEvidence?.contact))) {
@@ -1990,14 +2097,6 @@ export class ChatService {
             const backfill = !this.inboundBackfill.has(contact.id);
             const added = this.inboundShares.record(contact, backfill ? messages : fresh);
             if (backfill) this.inboundBackfill.add(contact.id);
-        // 安全暂停兜底：poll 开头已经把这些会话过滤掉了，这里再挡一次，防止其它入口
-        // （恢复请求、补答回读）绕过暂停。到期就解除，回到正常判定。
-        const safetyUntil = Date.parse(mark.safetyPaused?.until || '');
-        if (Number.isFinite(safetyUntil)) {
-          if (safetyUntil > Date.now()) continue;
-          delete mark.safetyPaused; if (mark.status === 'paused' && /^内容风险命中/.test(mark.reason || '')) { mark.status = 'ready'; mark.reason = ''; }
-          this.persist(); this.log('safety.pause_cleared', { recipientId: contact.id });
-        }
             if (added) this.log('inbound_share.recorded', { recipientId: contact.id, count: added, backfill });
           } catch { this.log('inbound_share.unavailable', { recipientId: contact.id, code: 'INBOUND_SHARE_JOURNAL_UNAVAILABLE' }); }
           if (fresh.some((item) => item.sender === 'unknown')) { mark.pending = { phase: 'unclassified', incoming: fresh.map((item) => ({ id: item.id, sender: item.sender, text: item.text || '' })), at: new Date().toISOString() }; throw new Error('新消息方向未确认，联系人已暂停，消息未计入已处理水位。'); }
@@ -2055,6 +2154,18 @@ export class ChatService {
             replyContext = messages.slice(from).filter(item => ['incoming', 'outgoing'].includes(item.sender) && supported(item) && !unsupported.includes(item));
           } else {
             replyContext = mark.context.slice(-replyContextLimit);
+          }
+          // 2026-12-10：页面快照会重新解析消息，把已落盘的视频摘要丢掉；而视频摘要只留在 mark.context 里。
+          // 「对方看完视频接着评论」时，下一轮回复从快照重建上下文就读不到视频讲了什么。这里把同一条消息
+          // 在会话上下文里已经准备好的标题与摘要补回去，让读过视频的内容在后续回复里继续可用。
+          {
+            const savedById = new Map(mark.context.map(item => [item.id, item]));
+            replyContext = replyContext.map(item => {
+              const saved = savedById.get(item.id);
+              if (!saved?.media || (!saved.media.summary && !saved.media.title)) return item;
+              if (item.media?.summary && item.media?.title) return item;
+              return { ...item, media: { ...(item.media || {}), ...(saved.media.title && !item.media?.title ? { title: saved.media.title } : {}), ...(saved.media.summary ? { summary: saved.media.summary } : {}) } };
+            });
           }
           if (referenced.some(message => !replyContext.some(item => item.id === message.id))) {
             const chosen = new Map([...replyContext.slice(-11), ...referenced].map(message => [message.id, message]));
@@ -2190,7 +2301,17 @@ export class ChatService {
           }
           const delivered = await this.deliverReply(contact, mark, reply, latest, signal, latestSnapshot);
           this.log('reply.timing', buildReplyTiming({ recipientId: contact.id, tModelStart, tModelEnd, tRereadEnd, now: Date.now() }));
+          if (safety && safety.action !== 'continue') this.log('reply.safety', { recipientId: contact.id, replyMessageId: delivered?.messageId ?? null, risk: safety.risk_level, action: safety.action, source: safety.source, degraded: safety.degraded });
           if (delivered?.confirmed === true) {
+            // 高风险：拒绝语已经发出，把这个会话冻住。不冻的话，同一个人隔一条再试探一句，
+            // 每隔几秒就会收到一遍拒绝语，反而像在搭理他。
+            if (safetyReject) {
+              const pauseHours = Number(this.safety.policy().highRisk.pauseHours) || 0;
+              mark.safetyPaused = { at: new Date().toISOString(), until: pauseHours > 0 ? new Date(Date.now() + pauseHours * 3_600_000).toISOString() : null, risk: safety.risk_level, reason: safety.reason || null };
+              if (pauseHours > 0) { mark.status = 'paused'; mark.reason = '内容风险命中，本会话自动回复暂停至 ' + mark.safetyPaused.until.replace('T', ' ').slice(0, 16) + '。'; }
+              this.persist();
+              this.log('safety.rejected', { recipientId: contact.id, replyMessageId: delivered.messageId, risk: safety.risk_level, reason: safety.reason, source: safety.source, pauseUntil: mark.safetyPaused.until });
+            }
             if (catchUpItem && mark.catchUp && mark.catchUp.id === catchUpItem.id) { mark.catchUp.handled = true; mark.catchUp.handledAt = new Date().toISOString(); this.persist(); this.log('reply.catch_up_sent', { recipientId: contact.id, messageId: catchUpItem.id, replyMessageId: delivered.messageId }); }
             // 把「这次回复到底带着哪些媒体证据」落成可核验记录，巡检脚本据此判断有没有越界描述。
             if (mediaObservations.length) this.log('reply.media_observed', { recipientId: contact.id, replyMessageId: delivered.messageId, items: mediaObservations.map(item => ({ messageId: item.messageId, mediaType: item.media?.type || null, videoId: item.sharedWork?.videoId || null, frameCount: Array.isArray(item.frames) ? item.frames.length : 0, scope: item.understandingScope || null })) });
@@ -2261,17 +2382,7 @@ export class ChatService {
           else if(signal.aborted||error.code==='CHAT_MAINTENANCE_REVOKED'){mark.status='ready';mark.reason='';if(mark.pending){mark.pending.phase='stopped-before-send';mark.pending.restartAllowed=(this.stopContext?.preservePending===true||error.code==='CHAT_MAINTENANCE_REVOKED')&&mark.pending.recoveryEvidence?.beforeDispatch===true;if(mark.pending.restartAllowed)allowMaintenanceRecovery(mark.pending);mark.reason=mark.pending.restartAllowed?'维护前未开始发送，待核对消息恢复。':'停止前的未答消息已保留，默认不补发。';}}
           else { mark.status='paused';mark.reason=redact(error.message,[this.config?.apiKey]);mark.accountActionRequired=error.needsUserAction===true; if(error.code==='CHAT_CONVERSATION_IDENTITY_MISMATCH')mark.identityReviewRequired=true;this.backlogPause(mark,'waiting-contact-recheck'); }
           this.persist(); if (!signal.aborted) this.log('contact.paused', { recipientId: contact.id, message: mark.reason });
-          if (safety && safety.action !== 'continue') this.log('reply.safety', { recipientId: contact.id, replyMessageId: delivered?.messageId ?? null, risk: safety.risk_level, action: safety.action, source: safety.source, degraded: safety.degraded });
         }
-            // 高风险：拒绝语已经发出，把这个会话冻住。不冻的话，同一个人隔一条再试探一句，
-            // 每隔几秒就会收到一遍拒绝语，反而像在搭理他。
-            if (safetyReject) {
-              const pauseHours = Number(this.safety.policy().highRisk.pauseHours) || 0;
-              mark.safetyPaused = { at: new Date().toISOString(), until: pauseHours > 0 ? new Date(Date.now() + pauseHours * 3_600_000).toISOString() : null, risk: safety.risk_level, reason: safety.reason || null };
-              if (pauseHours > 0) { mark.status = 'paused'; mark.reason = '内容风险命中，本会话自动回复暂停至 ' + mark.safetyPaused.until.replace('T', ' ').slice(0, 16) + '。'; }
-              this.persist();
-              this.log('safety.rejected', { recipientId: contact.id, replyMessageId: delivered.messageId, risk: safety.risk_level, reason: safety.reason, source: safety.source, pauseUntil: mark.safetyPaused.until });
-            }
       }
       try { await this.refreshTrends(signal); } catch (error) { this.log('trends.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
       try { await this.runStyleLearning(signal); } catch (error) { this.log('style.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }

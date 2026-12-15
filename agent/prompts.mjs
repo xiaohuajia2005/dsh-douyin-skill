@@ -22,6 +22,16 @@ export function buildChatPrompt() {
   }).join('\n');
 }
 
+export function buildUncertaintyRule() {
+  return [
+    '不确定就别编（硬规则）：',
+    '1. 话题涉及不确定的新名词、新梗、新热点、新人物，且手上没有可靠来源（知识库、已核实资料、当前消息本身能证明的内容）时，禁止编造它的定义、出处、时间、热度、作者或身份。',
+    '2. 这种时候只能说两件事之一：反问确认，例如「这个我还没跟上，是哪个呀？」；或明确说「不太确定，别误导你」。',
+    '3. 不要用「听说」「好像是」「据说是」带过；不要补具体日期、出处、数据；不要拿相似的东西硬套。',
+    '4. 有把握的部分正常答；不确定的部分单独说不确定，不混在一起说。',
+  ].join('\n');
+}
+
 export function buildEmojiGuidance(allowedEmoji) {
   const guidance = behaviorConfig().emoji.guidance;
   if (typeof guidance !== 'string') throw new Error('config/behavior.json 缺少 emoji.guidance');

@@ -69,6 +69,10 @@ export const TOOL_DEFINITIONS = [
     name:'douyin_chat_observe',description:'读取许可名单内指定表情或分享卡片的实际画面；分享视频只在允许的刷视频时间内采样，不能把封面当成看完整条作品。',
     parameters:{type:'object',properties:{recipientId:{type:'string',minLength:1,maxLength:500},messageId:{type:'string',minLength:1,maxLength:80}},required:['recipientId','messageId'],additionalProperties:false},
   },
+  {
+    name:'douyin_comment_read',description:'只读一条抖音公开视频已渲染的评论区文本（默认 20 条，最多 20 条），并把结果落盘到知识库 raw/comments；不点赞、不回复、不修改任何评论。',
+    parameters:{type:'object',properties:{url:{type:'string',minLength:1,maxLength:1000,description:'https://www.douyin.com/video/作品ID 或 v.douyin.com 短链；省略时必须给 videoId。'},videoId:{type:'string',minLength:6,maxLength:32,description:'纯数字作品ID。'},limit:{type:'integer',minimum:1,maximum:20,description:'最多返回条数，默认 20。'},root:{type:'string',maxLength:1000,description:'知识库根目录；省略时用 DOUYIN_WIKI_ROOT 或 ~/.dsh/douyin-wiki。'}},additionalProperties:false},
+  },
   {name:'douyin_video_limits_status',description:'读取允许观看开关、自定义时间段、当天已用观看时间和模型请求额度。',parameters:empty()},
   {name:'douyin_media_status',description:'读取可选音频能力的开关、后端及依赖状态；默认关闭，不返回任何密钥。',parameters:empty()},
   {name:'douyin_listen',description:'在音频开关开启且刷视频时间允许时，录取当前抖音视频最多10秒实际音轨并转写。不会录麦克风或其他程序声音。',parameters:{type:'object',properties:{seconds:{type:'number',minimum:1,maximum:10,description:'录取秒数，默认8，范围1至10。'}},additionalProperties:false}},
@@ -113,6 +117,11 @@ export function validateToolArguments(definition, args) {
   if(definition.name==='douyin_video_zoom'&&(!/^[a-f0-9-]{36}$/.test(args.sampleId)||!/^\d{1,64}$/.test(args.videoId)||args.cell<1||args.cell>16))throw new TypeError('须使用本入口返回的采样编号、作品ID和1至16格编号。');
   if (definition.name === 'douyin_interest_record' && (!args.evidenceId.trim() || !args.topic.trim() || !args.reflection.trim() || !['like','dislike','neutral'].includes(args.signal))) throw new TypeError('兴趣更新需要真实证据、主题、有效倾向与简短理由。');
   if(definition.name==='douyin_chat_observe' && !/^msg:[a-f0-9]{64}$/.test(args.messageId)) throw new TypeError('需要已读取的精确消息ID。');
+  if (definition.name === 'douyin_comment_read') {
+    if (args.url !== undefined && !/^https:\/\/(?:www\.|v\.)?douyin\.com\//.test(args.url)) throw new TypeError('url 必须是抖音链接。');
+    if (args.videoId !== undefined && !/^\d{6,32}$/.test(args.videoId)) throw new TypeError('作品ID须为纯数字。');
+    if (args.url === undefined && args.videoId === undefined) throw new TypeError('需要 url 或 videoId。');
+  }
   if(definition.name==='douyin_chat_emoji_save' && (!Array.isArray(args.items) || !args.items.length || args.items.length > 50)) throw new TypeError('表情备注须为 1 到 50 条数组。');
   if(definition.name==='douyin_chat_emoji_save' && args.items.some(item => !item || typeof item !== 'object' || typeof item.id !== 'string' || !/^\d{6,20}$/.test(item.id) || typeof item.remark !== 'string' || !item.remark.trim())) throw new TypeError('每条备注需要纯数字 id 和非空 remark。');
   if(definition.name==='douyin_chat_emoji_save' && args.items.some(item => Object.keys(item).some(key => !['id','remark'].includes(key)))) throw new TypeError('每条备注只接受 id 和 remark。');

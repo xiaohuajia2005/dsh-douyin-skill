@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { greetEligibility, buildGreetMessages, describeGreetSkip, GREET_CONTEXT_HOURS, CATCH_UP_MAX_AGE_HOURS } from '../service/proactive-context.mjs';
+import { greetEligibility, buildGreetMessages, describeGreetSkip, isPlatformNotice, GREET_CONTEXT_HOURS, CATCH_UP_MAX_AGE_HOURS } from '../service/proactive-context.mjs';
 
 // 固定时钟，避免测试随时区或运行时刻漂移。
 const NOW = Date.parse('2026-11-24T08:30:00+08:00');
@@ -182,4 +182,14 @@ test('C7 超窗问候不带旧正文：只留最后一条的结构，模型无�
   assert.equal(context[0].id, '2', '超窗后回退到"最后一条"的结构占位');
   assert.equal(context[0].text, '', '旧正文必须剥空，否则模型会接着几天前的话说');
   assert.equal(context[0].media, undefined);
+});
+
+test('P1 平台互关提示不算对方的话，不占补答窗口', () => {
+  assert.equal(isPlatformNotice('我们已互相关注，可以开始聊天了'), true);
+  assert.equal(isPlatformNotice('嘿嘿'), false);
+  assert.equal(isPlatformNotice(null), false);
+  // 当作本人发言后，静置够 2 小时即可问候，而不是等 12 小时补答窗口过去。
+  const treatedAsOwn = greetEligibility({ sender: 'outgoing', at: at(8), now: NOW, minIdleHours: 2, catchUpMaxAgeHours: 12 });
+  assert.equal(treatedAsOwn.ok, true);
+  assert.equal(treatedAsOwn.code, 'greet');
 });

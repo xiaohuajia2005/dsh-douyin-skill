@@ -5,7 +5,8 @@ import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryStore } from './memory.mjs?v=2';
-import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=19';
+import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=20';
+import { readPublicComments } from './comment-read.mjs?v=1';
 import { VideoLimits } from './video-limits.mjs';
 import { resolveRuntimePaths, resolveNodeExecutable } from './runtime-paths.mjs?v=10';
 import { PersonaMemory } from './persona-memory.mjs?v=10';
@@ -801,6 +802,16 @@ export class BrowserController {
           videoId:state?.video?.id,url:state?.video?.url,author:state?.video?.author,title:state?.video?.title});
       }
       if(name==='douyin_video_limits_status') return this.limits().state();
+      if (name === 'douyin_comment_read') {
+        const release = await lock(browserPageLock(this.source), signal, this.controlDirectory);
+        try {
+          if (!this.browser?.isConnected()) {
+            this.browser = await connectDedicatedBrowser(`http://127.0.0.1:${PORT}`, { signal, keepBrowser: this.detaching });
+            this.page = null;
+          }
+          return await readPublicComments({ browser: this.browser, url: args.url, videoId: args.videoId, limit: args.limit ?? 20, wikiRoot: args.root, signal });
+        } finally { release(); }
+      }
       this.watchVideoLimits();
       await this.checkVideoLimits(name);
       const release = await lock(browserPageLock(this.source),signal,this.controlDirectory);

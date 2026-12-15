@@ -72,18 +72,22 @@ export class MessageIdentityTracker {
       ? this.identifyRelative(conversationId, current, previous, initialized)
       : this.identifyAbsolute(conversationId, current, previous, initialized);
     if (new Set(identified.map(row => row.id)).size !== identified.length) throw new Error('网页消息身份重复，已停止自动回复以避免误判水位。');
-    this.windows.set(conversationId, identified);
+    // 2026-12-14：未落定的发出消息（乐观占位，serverConfirmed=false/pending/failed）不进入身份历史。
+    // 否则它会被原生 ID 归档或留在上一窗口里，等服务器确认后再读回就变成 known-old-window，
+    // 发送后的回读（要求 arrivalClassification === 'new-tail'）永远认不出这条自己刚发的消息。
+    const durable = identified.filter(row => !unsettledOutgoing(row));
+    this.windows.set(conversationId, durable);
     if (current.length) { this.modes.set(conversationId, mode); this.emptyBaselines.set(conversationId, false); }
     const nativeArchive = this.nativeIds.get(conversationId) ?? new Map();
-    for (const row of identified) if (nativeId(row)) nativeArchive.set(nativeId(row), row.id);
+    for (const row of durable) if (nativeId(row)) nativeArchive.set(nativeId(row), row.id);
     while (nativeArchive.size > 5000) nativeArchive.delete(nativeArchive.keys().next().value);
     this.nativeIds.set(conversationId, nativeArchive);
     if (mode === 'relative' && identified.length) {
       const snapshots = this.snapshots.get(conversationId) ?? [];
-      const identities = JSON.stringify(identified.map(row => row.id));
+      const identities = JSON.stringify(durable.map(row => row.id));
       const prior = snapshots.findIndex(window => JSON.stringify(window.map(row => row.id)) === identities);
       if (prior >= 0) snapshots.splice(prior, 1);
-      snapshots.push(identified);
+      snapshots.push(durable);
       while (snapshots.length > 128 || (snapshots.length > 1 && snapshots.reduce((sum, window) => sum + window.length, 0) > 5000)) snapshots.shift();
       this.snapshots.set(conversationId, snapshots);
     }
@@ -194,10 +198,10 @@ export class MessageIdentityTracker {
       const id = old?.id ?? known?.id ?? this.nativeIdentity(conversationId, row) ?? `msg:${hash(JSON.stringify([conversationId, fingerprint]))}`;
       return { ...this.result(row, id, classification, nativeId(row) ? 'dom-message-id' : 'dom-order-content-fingerprint'), fingerprint };
     });
-    for (const row of identified) archive.set(row.fingerprint, { id: row.id });
+    for (const row of identified) if (!unsettledOutgoing(row)) archive.set(row.fingerprint, { id: row.id });
     while (archive.size > 5000) archive.delete(archive.keys().next().value);
     this.known.set(conversationId, archive);
-    const orders = current.filter(reliableOrder).map(row => row.order);
+    const orders = current.filter(row => reliableOrder(row) && !unsettledOutgoing(row)).map(row => row.order);
     if (orders.length) this.frontiers.set(conversationId, Math.max(frontier ?? -1, ...orders));
     return identified;
   }
