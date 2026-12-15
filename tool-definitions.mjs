@@ -70,8 +70,8 @@ export const TOOL_DEFINITIONS = [
     parameters:{type:'object',properties:{recipientId:{type:'string',minLength:1,maxLength:500},messageId:{type:'string',minLength:1,maxLength:80}},required:['recipientId','messageId'],additionalProperties:false},
   },
   {
-    name:'douyin_comment_read',description:'只读一条抖音公开视频已渲染的评论区文本（默认 20 条，最多 20 条），并把结果落盘到知识库 raw/comments；不点赞、不回复、不修改任何评论。',
-    parameters:{type:'object',properties:{url:{type:'string',minLength:1,maxLength:1000,description:'https://www.douyin.com/video/作品ID 或 v.douyin.com 短链；省略时必须给 videoId。'},videoId:{type:'string',minLength:6,maxLength:32,description:'纯数字作品ID。'},limit:{type:'integer',minimum:1,maximum:20,description:'最多返回条数，默认 20。'},root:{type:'string',maxLength:1000,description:'知识库根目录；省略时用 DOUYIN_WIKI_ROOT 或 ~/.dsh/douyin-wiki。'}},additionalProperties:false},
+    name:'douyin_comment_read',description:'只读一条抖音公开视频已渲染的评论区文本（默认 20 条，最多 20 条），并把结果落盘到知识库 raw/comments；不点赞、不回复、不修改任何评论。落盘位置固定在本机知识库根目录内，不能指定任意路径；返回值只含相对路径。',
+    parameters:{type:'object',properties:{url:{type:'string',minLength:1,maxLength:1000,description:'https://www.douyin.com/video/作品ID 或 v.douyin.com 短链；省略时必须给 videoId。'},videoId:{type:'string',minLength:6,maxLength:32,description:'纯数字作品ID。'},limit:{type:'integer',minimum:1,maximum:20,description:'最多返回条数，默认 20。'}},additionalProperties:false},
   },
   {name:'douyin_video_limits_status',description:'读取允许观看开关、自定义时间段、当天已用观看时间和模型请求额度。',parameters:empty()},
   {name:'douyin_media_status',description:'读取可选音频能力的开关、后端及依赖状态；默认关闭，不返回任何密钥。',parameters:empty()},

@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMemoryShareable } from './memory-sharing.mjs';
 import { DEFAULT_SHARED_MEMORY_PATH, sharedMemoryPath, openCentralDatabase, loadQQMemoryConfig, syncQQToCentral, recallCentralMemory, centralEntry, sourceAwareEntry, resolveMemorySources, MAX_SOURCE_MEMORY_REFS, scrubMemoryText, scrubMetadataStrings } from './qq-sync.mjs';
 
 export const DEFAULT_MEMORY_PATH = DEFAULT_SHARED_MEMORY_PATH;
@@ -30,12 +31,9 @@ export function resolveQQMemoryPath(dbPath, { env = process.env, sourceRoot = QQ
   return path.join(sourceRoot, 'state', 'bridge.db');
 }
 
-export function isChatShareableMemory(item) {
-  if (!item || !['video', 'qq', 'qq-history'].includes(item.origin) || typeof item.content !== 'string' || !item.content.trim()) return false;
-  const metadata = item.metadata || {};
-  if (metadata.sourceType === 'private' || metadata.privacy === 'internal-reference' || String(metadata.visibility || '').startsWith('private')) return false;
-  if (item.origin !== 'video' && metadata.sourceType !== 'group') return false;
-  return item.origin === 'video' || item.origin === 'qq' && item.status === 'confirmed' || item.origin === 'qq-history' && item.status === 'observed-history';
+export function isChatShareableMemory(item, policy) {
+  // 2026-12-15 审计：口径收在 memory-sharing.mjs —— 默认只共享确认事实，原始 QQ 群历史需逐来源 opt-in。
+  return isMemoryShareable(item, policy);
 }
 
 function text(value, name, max, optional = false) {

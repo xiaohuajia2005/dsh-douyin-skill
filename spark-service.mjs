@@ -6,7 +6,7 @@ import { allowedWindow, validateVideoPolicy } from './video-limits.mjs';
 import { messageFingerprint } from './chat-message.mjs';
 import { analyzeConversationDay } from './chat-browser.mjs?v=25';
 import { OutboundCoordinator } from './outbound-send.mjs';
-import { SparkAgent } from './spark-agent.mjs?v=9';
+import { SparkAgent } from './spark-agent.mjs?v=10';
 import { loadApiConfig, redact } from './api-agent.mjs';
 import { isStoredContactAuthorized, matchesAuthorizedContact } from './contact-authorization.mjs';
 import { acquireStateLock, processAlive as alive } from './service/state-lock.mjs';

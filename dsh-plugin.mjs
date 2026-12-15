@@ -1,4 +1,4 @@
-import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=20';
+import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=21';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
@@ -16,7 +16,8 @@ import { UsageLedger } from './usage-ledger.mjs?v=2';
 import { DiagnosticsService } from './diagnostics.mjs?v=19';
 import { WatchOptions } from './watch-options.mjs';
 import { createShutdownBudget, formatShutdownReport } from './service/shutdown-budget.mjs';
-import { installExitTrace, staleExitCode, EXIT_TRACE_FILE } from './service/exit-trace.mjs';
+import { installExitTrace, staleExitCode, ownCleanupExitCode, EXIT_TRACE_FILE } from './service/exit-trace.mjs';
+import { ensureRelocatedState } from './service/state-relocation.mjs';
 import { beginRun, finishRun, describeUncleanRun, RUN_MARKER_FILE } from './service/run-marker.mjs';
 
 export const name = 'douyin-browser';
@@ -170,6 +171,15 @@ export function createNativeLaunchCommand({ getController, lifetimeSignal } = {}
 }
 
 export async function apply(ctx, config = {}) {
+  // 2026-12-15 审计：状态（水位/许可/发送收据/日志）不能再放插件安装目录。
+  // 首次启动时在解析任何路径之前做一次原子迁移到 ~/.dsh/douyin-browser/state，
+  // 旧 state 原样保留，位置记录写进 runtime-location.json；失败就继续用旧目录，不影响启动。
+  let relocation = null;
+  try {
+    relocation = ensureRelocatedState();
+    if (relocation.status === 'migrated') console.warn(`[douyin] 状态目录已迁移到 ${relocation.stateDir}（原目录 ${relocation.from} 保留）`);
+    else if (relocation.status === 'failed' || relocation.status === 'target-exists') console.warn(`[douyin] 状态目录未迁移（${relocation.status}）：${relocation.error || relocation.target || ''}`);
+  } catch (error) { console.warn('[douyin] 状态目录迁移检查失败，继续使用原目录：', error?.message || String(error)); }
   let controllerPromise;
   let controllerRef = null;
   let watchPromise;
@@ -201,7 +211,7 @@ export async function apply(ctx, config = {}) {
   const getController = () => {
     if (disposed) throw new Error('抖音插件已卸载。');
     // 调度器复用延迟创建的控制器；只有实际观看或已许可回复需要浏览器。
-    controllerPromise ??= import('./core.mjs?v=31')
+    controllerPromise ??= import('./core.mjs?v=32')
       .then(({ BrowserController }) => (controllerRef = new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona })))
       .catch((error) => { controllerPromise = undefined; controllerRef = null; throw error; });
     return controllerPromise;
@@ -213,7 +223,7 @@ export async function apply(ctx, config = {}) {
     return sharedPersona;
   }});
   const getWatch=async(exec,starting)=>{
-    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=20')]).then(async ([controller,{AutonomousWatch}])=>{
+    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=21')]).then(async ([controller,{AutonomousWatch}])=>{
       if(starting) sharedPersona.initialize({importLegacy:false});
       const route=exec.agent?.session?.requestHeader?.()?.config ?? exec.agent?.options ?? {};
       return new AutonomousWatch({controller,videoLimits:controller.limits(),personaMemory:sharedPersona,commentService:await controller.getComments(),reportService:await controller.getReport(),source:'dsh',config:{apiKey:'',baseUrl:'https://api.deepseek.com',model:route.model||'deepseek-flash'},...(starting?{decisionProvider:createNativeWatchDecision({llm:optionalService(ctx,'llm'),attachments:optionalService(ctx,'attachments'),agent:exec.agent})}:{})});
@@ -257,18 +267,15 @@ export async function apply(ctx, config = {}) {
   const definitions = createNativeToolDefinitions({ ctx, getController, getWatch, getSpark, getDiagnostics, attachPersona:personaBinding.attach });
   const disposers = [];
   const launchLifetime = new AbortController();
-  let commandFiber, settingsFiber, cleanupPromise;
+  let commandFiber, settingsFiber, cleanupPromise, cleanupFailed = false;
   const teardown = () => cleanupPromise ??= (async () => {
     disposed = true;
-    // 先把此刻的退出码记下来。宿主关闭收尾那句 process.exit() 不带参数，会沿用 process.exitCode，
-    // 而 Electron 外壳把非零退出码一律当「后端异常退出」弹窗。若卸载前就已经是 1，说明这是会话期间
-    // 被置上的、与本次清理无关：证据落进 shutdown-trace.log，然后清掉，别再让外壳误判成崩溃。
+    // 先把此刻的退出码记下来。宿主关闭收尾那句 process.exit() 不带参数，会沿用 process.exitCode。
+    // 2026-12-15 审计：这里不再无条件把任何非零退出码归零 —— 会话期间别人置上的退出码不能被我们掩掉；
+    // 只有卸载收尾里本插件自己的清理错误（从干净变非零）才由下面 finally 处理并记轨迹。
+    const beforeExitCode = process.exitCode;
     const stale = staleExitCode(process.exitCode);
     exitTrace.write({ phase: 'teardown.start', exitCode: process.exitCode, detail: stale === undefined ? '' : `非零退出码 ${stale} 在卸载前已存在` });
-    if (stale !== undefined) {
-      process.exitCode = 0;
-      exitTrace.write({ phase: 'teardown.reset_exit_code', exitCode: 0, detail: `原值 ${stale}` });
-    }
     // 卸载期间任何入口的中止都只放行、不关专用浏览器（好友互动、自动观看、续火花各有自己的 abort）。
     // 控制器已经建好就把标记同步置上，下面的 abort 才看不到「关浏览器」这条老路。
     if (controllerRef) controllerRef.detaching = true;
@@ -299,10 +306,17 @@ export async function apply(ctx, config = {}) {
       // 否则每次关 DSH 都陪葬一个浏览器，下次启动的第一次读取必然撞「页面已关闭」。
       if (controllerPromise) await shutdown.step('plugin.controller', () => controllerPromise.then((controller) => { if (sharedState?.worker?.alive && !sharedState.owned && sharedState.worker.source === 'dsh') controller.limitsEnabled = false; return controller.close?.({ budget: shutdown, keepBrowser: true }); }), 1500);
     } catch (error) {
+      cleanupFailed = true;
       console.warn('[douyin] 卸载收尾未完成：', error?.message || String(error));
     } finally {
       const report = shutdown.report();
       if (report.timedOut.length) console.warn(formatShutdownReport(report));
+      // 只有卸载收尾期间由本插件清理步骤置上的非零退出码才归零（见 service/exit-trace.mjs）。
+      const ownFailure = ownCleanupExitCode({ before: beforeExitCode, after: process.exitCode, cleanupFailed: cleanupFailed || report.timedOut.length > 0 });
+      if (ownFailure !== undefined) {
+        process.exitCode = 0;
+        exitTrace.write({ phase: 'teardown.own_cleanup_exit_code', exitCode: 0, detail: `插件清理错误 ${ownFailure}，已归零` });
+      }
       exitTrace.write({ phase: 'teardown.done', exitCode: process.exitCode, detail: report.timedOut.length ? formatShutdownReport(report) : 'ok' });
       // 只有全部步骤都在预算内收完才敢写 clean：有步骤被放弃说明水位可能只落了一半，
       // 下一次启动重扫一轮比假装干净安全。

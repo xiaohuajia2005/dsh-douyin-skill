@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { BEHAVIOR_THRESHOLDS } from './persona-memory.mjs';
 import { acquireStateLock } from './service/state-lock.mjs';
+import { readEventLinesForDay } from './service/event-log.mjs';
 
 const MARKER = '<!-- DAFEIYU_VIDEO_DAILY_REPORT_V1 ';
 const MAX_SOURCE = 8 * 1024 * 1024, MAX_REPORT = 2 * 1024 * 1024;
@@ -221,7 +222,7 @@ export class DailyReport {
     let replies = 0;
     try {
       const file = path.join(this.stateDir, 'chat-events.jsonl');
-      if (fs.existsSync(file)) for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      for (const line of readEventLinesForDay(file, date)) {
         if (!line.includes('"type":"reply.sent"')) continue;
         try { const event = JSON.parse(line); if (event?.type === 'reply.sent' && event.at && day(event.at) === date) replies += 1; } catch {}
       }
@@ -256,7 +257,7 @@ export class DailyReport {
     try {
       const file = path.join(this.stateDir, 'comment-events.jsonl');
       const counts = new Map();
-      if (fs.existsSync(file)) for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      for (const line of readEventLinesForDay(file, date)) {
         if (!line.trim()) continue;
         let event;
         try { event = JSON.parse(line); } catch { continue; }

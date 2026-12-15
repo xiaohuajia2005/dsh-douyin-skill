@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
 import { acquireStateLock } from './service/state-lock.mjs';
+import { isAutomationOn } from './automation-switches.mjs';
 
 const defaults = () => ({ version: 1, enabled: true });
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
@@ -148,12 +149,15 @@ export class FriendInteractions {
     }
     if (sparkError) throw sparkError;
     if (!this.checkRevocation()) { await this.disable(); return; }
+    // 2026-12-15 审计：四个独立总开关优先于好友互动总开关；关闭的类别不再被这里自动拉起或自动开启。
+    const replySwitchOn = isAutomationOn(this.stateDir, 'reply');
+    const shareSwitchOn = isAutomationOn(this.stateDir, 'share');
     this.chatStopKey = '';
     const chatState = this.chat.state();
     if (!chatState.policy?.allowlist?.length) { this.status = 'waiting-contacts'; this.lastError = ''; return; }
     if (!active(chatState) && chatState.contacts?.some(item => ['inflight', 'delivery-uncertain'].includes(item.status))) throw fail('好友互动有未确认发送，请先核对原收据；不会重置或重发。');
     const shareState = this.share.state();
-    if (!shareState.enabled && !shareState.paused && !shareState.recoveryRequired) {
+    if (shareSwitchOn && !shareState.enabled && !shareState.paused && !shareState.recoveryRequired) {
       try { await this.share.configure({ enabled: true }, { explicit: true }); }
       catch (error) {
         const latestShareState = this.share.state();
@@ -162,6 +166,7 @@ export class FriendInteractions {
       if (!this.checkRevocation()) { await this.disable(); return; }
     }
     if (active(chatState)) { this.status = chatState.starting ? 'starting' : 'running'; this.lastError = ''; this.deferUntil = 0; this.clearWait(); return; }
+    if (!replySwitchOn) { this.status = 'waiting'; this.waitReason = '私信自动回复总开关已关闭（终端运行 node automation-switch.mjs on reply 可重新开启）；未自动启动回复服务。'; this.lastError = ''; return; }
     if (Date.now() < this.deferUntil) { this.status = 'waiting'; return; }
     if (chatState.contacts?.some(item => ['inflight', 'delivery-uncertain'].includes(item.status))) throw fail('好友互动有未确认发送，请先核对原收据；不会重置或重发。');
     if (!await this.modelReady()) { this.status = 'waiting-model'; this.lastError = ''; return; }

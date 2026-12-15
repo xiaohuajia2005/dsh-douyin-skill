@@ -4,9 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MemoryStore } from './memory.mjs?v=2';
-import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=20';
-import { readPublicComments } from './comment-read.mjs?v=1';
+import { MemoryStore } from './memory.mjs?v=3';
+import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=21';
+import { readPublicComments } from './comment-read.mjs?v=2';
 import { VideoLimits } from './video-limits.mjs';
 import { resolveRuntimePaths, resolveNodeExecutable } from './runtime-paths.mjs?v=10';
 import { PersonaMemory } from './persona-memory.mjs?v=10';
@@ -18,6 +18,8 @@ import { playbackProgress as sharedProgress } from './evidence/video-progress.mj
 import { dedicatedHostReadiness } from './service/host-readiness.mjs';
 import { createShutdownBudget } from './service/shutdown-budget.mjs';
 import { closeBrowserOnAbort } from './service/browser-session.mjs';
+// 2026-12-15 审计：转发/启动服务/写跨应用记忆改为一次性人工确认令牌（本机 CLI 签发）。
+import { consumeApproval } from './service/approval-tokens.mjs';
 // 迭代 13 起实现搬进 service/host-readiness.mjs，这里保留同名导出，外部调用方零改动。
 export { dedicatedHostReadiness };
 
@@ -527,7 +529,7 @@ export class BrowserController {
   }
   store() { return this.memory ??= new MemoryStore(resolveRuntimePaths().memoryDbPath); }
   async observeSharedWork(input) {
-    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=20');
+    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=21');
     const release = await lock('chat-shared-video', input.signal, this.controlDirectory);
     try {
       return await observeChatSharedWork({ ...input, videoLimits: this.limits(),
@@ -544,7 +546,7 @@ export class BrowserController {
     return this.personaMemory;
   }
   getChatService() {
-    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=25'),import('./chat-service.mjs?v=40'),import('./usage-ledger.mjs?v=2')])
+    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=25'),import('./chat-service.mjs?v=41'),import('./usage-ledger.mjs?v=2')])
       .then(([{ChatBrowser},{ChatService},{UsageLedger}])=>{const stateDir=this.limits().stateDir,source=this.source==='dsh'?'dsh':'api';const service=new ChatService({stateDir,browser:new ChatBrowser({source:source==='dsh'?'dsh-chat':'api-chat'}),onPrepared:options=>this.releaseIdlePreparePage(options),observeSharedWork:input=>this.observeSharedWork(input),videoLimits:this.limits()});service.agent.personaMemory=this.getPersonaMemory();service.agent.getMemoryStore=()=>this.store();service.agent.usageLedger=new UsageLedger({stateDir});service.agent.source=source;return service;})
       .catch(error=>{this.chatPromise=null;throw error;});
     return this.chatPromise;
@@ -558,11 +560,11 @@ export class BrowserController {
     return this.commenterPromise;
   }
   getComments() {
-    this.commentsPromise ??= import('./autonomous-comments.mjs?v=11').then(({ AutonomousComments }) => new AutonomousComments({ controller: this, personaMemory: this.getPersonaMemory(), videoLimits: this.limits(), stateDir: this.limits().stateDir, source: this.source === 'dsh' ? 'dsh' : 'api' })).catch(error => { this.commentsPromise = null; throw error; });
+    this.commentsPromise ??= import('./autonomous-comments.mjs?v=12').then(({ AutonomousComments }) => new AutonomousComments({ controller: this, personaMemory: this.getPersonaMemory(), videoLimits: this.limits(), stateDir: this.limits().stateDir, source: this.source === 'dsh' ? 'dsh' : 'api' })).catch(error => { this.commentsPromise = null; throw error; });
     return this.commentsPromise;
   }
   getReport() {
-    this.reportPromise ??= import('./daily-report.mjs?v=11').then(({ DailyReport }) => new DailyReport({ personaMemory: this.getPersonaMemory(), stateDir: this.limits().stateDir })).catch(error => { this.reportPromise = null; throw error; });
+    this.reportPromise ??= import('./daily-report.mjs?v=12').then(({ DailyReport }) => new DailyReport({ personaMemory: this.getPersonaMemory(), stateDir: this.limits().stateDir })).catch(error => { this.reportPromise = null; throw error; });
     return this.reportPromise;
   }
   getWatchMode() {
@@ -768,7 +770,12 @@ export class BrowserController {
         const chat=await this.getChatService();aborted(signal);
         if(name==='douyin_chat_contacts') return chat.listContacts({signal});
         if(name==='douyin_chat_status') return chat.state();
-        if(name==='douyin_chat_start') return chat.start({signal});
+        if(name==='douyin_chat_start') {
+          // 启动私信自动回复服务要一次性人工确认：模型不能只凭一次工具调用就把回复服务拉起来。
+          const approval = consumeApproval({ stateDir: this.limits().stateDir, kind: 'chat-start' });
+          if (!approval.ok) return { ok: false, humanActionRequired: true, code: 'HUMAN_APPROVAL_REQUIRED', reason: '启动私信自动回复需要本机确认：在终端运行 node approve-action.mjs chat-start，然后在 10 分钟内重试。' };
+          return chat.start({signal});
+        }
         if(name==='douyin_chat_stop') return chat.stop();
         if(name==='douyin_chat_read') return chat.readConversation(args.recipientId,{signal});
         if(name==='douyin_chat_observe') return chat.observeMessage(args.recipientId,args.messageId,{signal});
@@ -786,30 +793,45 @@ export class BrowserController {
       if (name === 'douyin_report_generate') return (await this.getReport()).generate({ reason: 'manual' });
       if(name==='douyin_media_status') return (await this.getMediaAdapter()).status();
       if(name==='douyin_forward_video') {
+        // 原来这里无条件传 humanAuthorized:true —— 模型调工具就等于人工点了转发。
+        // 现在必须先有本机终端签发、且核对过收件人的一次性令牌；没有令牌宁可不转发。
+        const approval = consumeApproval({ stateDir: this.limits().stateDir, kind: 'forward', match: { recipientId: args.recipientId } });
+        if (!approval.ok) return { confirmed: false, deliveryUncertain: false, humanActionRequired: true, code: 'HUMAN_APPROVAL_REQUIRED', reason: `转发需要本机一次性人工确认：在终端运行 node approve-action.mjs forward --recipient ${args.recipientId}，10 分钟内有效。` };
         return (await this.getForwarder()).forward(args,{signal,humanAuthorized:true});
       }
       if (name==='douyin_recall') return this.store().recall({query:args.query??'',limit:args.limit??10});
       if (name==='douyin_persona_status') return this.getPersonaMemory().snapshot();
       if (name==='douyin_watch_status') {
-        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=20');
+        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=21');
         this.watchStatusReader??=new AutonomousWatch({controller:this,config:{},videoLimits:this.limits(),personaMemory:this.getPersonaMemory(),source:this.source==='dsh'?'dsh':'api',stateDir:this.limits().stateDir});
         return this.watchStatusReader.state();
       }
-      if (name==='douyin_interest_record') return this.getPersonaMemory().updateAgentInterests({ evidenceId:args.evidenceId,topics:[{topic:args.topic,signal:args.signal}],reflection:args.reflection },{source:this.source==='dsh'?'dsh':'api'});
+      if (name==='douyin_interest_record') {
+        // 写跨应用共享记忆同样要一次性人工确认，模型不能自行往共享记忆里写内容。
+        const approval = consumeApproval({ stateDir: this.limits().stateDir, kind: 'memory-write' });
+        if (!approval.ok) return { ok: false, humanActionRequired: true, code: 'HUMAN_APPROVAL_REQUIRED', reason: '写入跨应用共享记忆需要本机一次性确认：在终端运行 node approve-action.mjs memory-write，10 分钟内有效。' };
+        return this.getPersonaMemory().updateAgentInterests({ evidenceId:args.evidenceId,topics:[{topic:args.topic,signal:args.signal}],reflection:args.reflection },{source:this.source==='dsh'?'dsh':'api'});
+      }
       if (name==='douyin_remember') {
+        const approval = consumeApproval({ stateDir: this.limits().stateDir, kind: 'memory-write' });
+        if (!approval.ok) return { ok: false, humanActionRequired: true, code: 'HUMAN_APPROVAL_REQUIRED', reason: '写入跨应用共享记忆需要本机一次性确认：在终端运行 node approve-action.mjs memory-write，10 分钟内有效。' };
         const state = this.page && !this.page.isClosed() ? await this.state({record:false}) : null;
         return this.store().remember({content:args.content,kind:args.kind??'note',source:this.source,
           videoId:state?.video?.id,url:state?.video?.url,author:state?.video?.author,title:state?.video?.title});
       }
       if(name==='douyin_video_limits_status') return this.limits().state();
       if (name === 'douyin_comment_read') {
+        // 2026-12-15 审计：评论读取会打开作品页，同样受允许观看时段与每日额度约束。
+        this.watchVideoLimits();
+        await this.checkVideoLimits('douyin_comment_read');
         const release = await lock(browserPageLock(this.source), signal, this.controlDirectory);
         try {
           if (!this.browser?.isConnected()) {
             this.browser = await connectDedicatedBrowser(`http://127.0.0.1:${PORT}`, { signal, keepBrowser: this.detaching });
             this.page = null;
           }
-          return await readPublicComments({ browser: this.browser, url: args.url, videoId: args.videoId, limit: args.limit ?? 20, wikiRoot: args.root, signal });
+          // 不再透传 args.root：落盘位置固定在知识库根目录（comment-read 内部再校验一次）。
+          return await readPublicComments({ browser: this.browser, url: args.url, videoId: args.videoId, limit: args.limit ?? 20, signal });
         } finally { release(); }
       }
       this.watchVideoLimits();

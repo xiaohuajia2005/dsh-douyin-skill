@@ -1,4 +1,5 @@
 import { readFriendInteractionsEnabled, acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
+import { isAutomationOn } from './automation-switches.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -9,6 +10,18 @@ import { inboundShareOf, inboundReceipts } from './inbound-shares.mjs';
 
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const day = now => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(now));
+// 2026-12-15 审计：自主分享恢复硬上限（每日次数、收件人冷却、安静时段），不再只靠提示词约束。
+export const SHARE_DEFAULTS = Object.freeze({ version: 1, enabled: false, dailyLimit: 3, recipientCooldownHours: 24, quietStartHour: 23, quietEndHour: 8 });
+const SHANGHAI_HOUR = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', hour12: false });
+export function shanghaiHour(now = Date.now()) {
+  const value = Number(SHANGHAI_HOUR.format(new Date(now)));
+  return Number.isFinite(value) ? value % 24 : null;
+}
+export function inQuietHours(hour, startHour, endHour) {
+  if (!Number.isInteger(hour) || !Number.isInteger(startHour) || !Number.isInteger(endHour)) return true; // 读不到时间按安静处理
+  if (startHour === endHour) return false;
+  return startHour > endHour ? hour >= startHour || hour < endHour : hour >= startHour && hour < endHour;
+}
 const read = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return fallback; throw fail('自主分享记录无法读取，未重置许可、预算或未确认收据。'); } };
 const write = (file, value) => { const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`; try { fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, file); } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); } };
 const recipientPattern = /^conv:[a-f0-9]{64}$/;
@@ -57,9 +70,16 @@ export class AutonomousShare {
     try { return action(); } finally { release(); }
   }
   policy() {
-    const value = read(this.files.policy, { version: 1, enabled: false, dailyLimit: null });
-    if (!value || value.version !== 1 || typeof value.enabled !== 'boolean') throw fail('自主分享许可损坏，未启用发送。');
-    return {...value,dailyLimit:null};
+    const raw = read(this.files.policy, { version: 1, enabled: false });
+    if (!raw || raw.version !== 1 || typeof raw.enabled !== 'boolean') throw fail('自主分享许可损坏，未启用发送。');
+    const dailyLimit = raw.dailyLimit === undefined || raw.dailyLimit === null ? SHARE_DEFAULTS.dailyLimit : raw.dailyLimit;
+    if (!Number.isSafeInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 10) throw fail('自主分享每日上限须为 1 到 10 的整数。');
+    const recipientCooldownHours = raw.recipientCooldownHours === undefined ? SHARE_DEFAULTS.recipientCooldownHours : raw.recipientCooldownHours;
+    if (!Number.isFinite(recipientCooldownHours) || recipientCooldownHours < 1 || recipientCooldownHours > 168) throw fail('自主分享收件人冷却须在 1 到 168 小时之间。');
+    const quietStartHour = raw.quietStartHour === undefined ? SHARE_DEFAULTS.quietStartHour : raw.quietStartHour;
+    const quietEndHour = raw.quietEndHour === undefined ? SHARE_DEFAULTS.quietEndHour : raw.quietEndHour;
+    if (!Number.isInteger(quietStartHour) || quietStartHour < 0 || quietStartHour > 23 || !Number.isInteger(quietEndHour) || quietEndHour < 0 || quietEndHour > 23) throw fail('自主分享安静时段须为 0 到 23 的整点。');
+    return { version: 1, enabled: raw.enabled, dailyLimit, recipientCooldownHours, quietStartHour, quietEndHour };
   }
   ledger() {
     const value = read(this.files.ledger, { version: 1, days: {}, operations: [] });
@@ -94,7 +114,7 @@ export class AutonomousShare {
     const activeOperation = busy && typeof guard.operationId === 'string' && unresolved.find(item => item.operationId === guard.operationId && item.pid === guard.pid && ['reserved', 'clicking'].includes(item.status));
     const needsReview = unresolved.filter(item => item !== activeOperation), inProgress = Boolean(activeOperation);
     const activity = needsReview.length || recoveryRequired ? { status: 'needs-review' } : inProgress ? { status: 'sending', phase: activeOperation.status, operationId: activeOperation.operationId } : { status: 'idle' };
-    return { protocol: 'autonomous-share-v1', enabled: policy.enabled, dailyLimit: null, timeZone: 'Asia/Shanghai', daily: { date, attempts: ledger.days[date] || 0, limit: null, remaining: null }, recipients, shareableRecipients, unavailableRecipients, paused: needsReview.length > 0 || recoveryRequired, busy, inProgress, activity, needsReview: needsReview.map(({ operationId, videoId, recipientId, status, forwardOperationId, startedAt, failure }) => ({ operationId, videoId, recipientId, status, forwardOperationId, startedAt, ...(failure ? { failure: failureOf(failure) } : {}) })), recoveryRequired, receiptsFile: this.files.ledger, recent: ledger.operations.slice(-10).map(({ operationId, videoId, recipientId, status, forwardOperationId, messageId, startedAt, completedAt, failure }) => ({ operationId, videoId, recipientId, status, forwardOperationId, messageId, startedAt, completedAt, ...(failure ? { failure: failureOf(failure) } : {}) })) };
+    return { protocol: 'autonomous-share-v1', enabled: policy.enabled, dailyLimit: policy.dailyLimit, timeZone: 'Asia/Shanghai', daily: { date, attempts: ledger.days[date] || 0, limit: policy.dailyLimit, remaining: Math.max(0, policy.dailyLimit - (ledger.days[date] || 0)) }, quiet: { startHour: policy.quietStartHour, endHour: policy.quietEndHour, active: inQuietHours(shanghaiHour(this.now()), policy.quietStartHour, policy.quietEndHour) }, recipientCooldownHours: policy.recipientCooldownHours, recipients, shareableRecipients, unavailableRecipients, paused: needsReview.length > 0 || recoveryRequired, busy, inProgress, activity, needsReview: needsReview.map(({ operationId, videoId, recipientId, status, forwardOperationId, startedAt, failure }) => ({ operationId, videoId, recipientId, status, forwardOperationId, startedAt, ...(failure ? { failure: failureOf(failure) } : {}) })), recoveryRequired, receiptsFile: this.files.ledger, recent: ledger.operations.slice(-10).map(({ operationId, videoId, recipientId, status, forwardOperationId, messageId, startedAt, completedAt, failure }) => ({ operationId, videoId, recipientId, status, forwardOperationId, messageId, startedAt, completedAt, ...(failure ? { failure: failureOf(failure) } : {}) })) };
   }
   context({ videoId } = {}) {
     const state = this.state();
@@ -102,15 +122,28 @@ export class AutonomousShare {
     const processedRecipients = typeof videoId === 'string' && /^\d{1,64}$/.test(videoId) ? [...new Map(this.ledger().operations.filter(item => item.videoId === videoId && permitted.has(item.recipientId) && processedStatuses.has(item.status)).map(({ recipientId, status }) => [recipientId, { recipientId, status }])).values()] : [];
     // 这条作品本来就是这些对象发过来的：再回发一次就是重复。
     const receivedRecipients = typeof videoId === 'string' && /^\d{1,64}$/.test(videoId) ? inboundReceipts(this.stateDir, { videoId, now: this.now() }).filter(item => permitted.has(item.recipientId)).map(({ recipientId, at }) => ({ recipientId, at })) : [];
-    return { enabled: readFriendInteractionsEnabled(this.stateDir) && state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0, dailyRemaining: null, paused: state.paused, recipients: state.shareableRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
+    const sharePolicy = this.policy();
+    const dailyRemaining = Math.max(0, sharePolicy.dailyLimit - (this.ledger().days[day(this.now())] || 0));
+    return { enabled: readFriendInteractionsEnabled(this.stateDir) && state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0 && dailyRemaining > 0 && !inQuietHours(shanghaiHour(this.now()), sharePolicy.quietStartHour, sharePolicy.quietEndHour), dailyRemaining, paused: state.paused, recipients: state.shareableRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
   }
   configure(input = {}, { explicit = false } = {}) {
     if (!explicit) throw fail('自主分享许可只能由用户在本机设置。', 403);
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['enabled', 'dailyLimit'].includes(key)) || typeof input.enabled !== 'boolean') throw fail('自主分享只接受开关；旧版每日上限参数不再限制次数。', 400);
+    const allowedKeys = ['enabled', 'dailyLimit', 'recipientCooldownHours', 'quietStartHour', 'quietEndHour'];
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !allowedKeys.includes(key)) || typeof input.enabled !== 'boolean') throw fail('自主分享只接受开关、每日上限（1~10）、收件人冷却（1~168 小时）和安静时段（0~23 整点）。', 400);
     this.control(() => {
       const policy = this.policy();
+      const next = {
+        ...policy, enabled: input.enabled,
+        dailyLimit: input.dailyLimit === undefined ? policy.dailyLimit : input.dailyLimit,
+        recipientCooldownHours: input.recipientCooldownHours === undefined ? policy.recipientCooldownHours : input.recipientCooldownHours,
+        quietStartHour: input.quietStartHour === undefined ? policy.quietStartHour : input.quietStartHour,
+        quietEndHour: input.quietEndHour === undefined ? policy.quietEndHour : input.quietEndHour,
+      };
+      if (!Number.isSafeInteger(next.dailyLimit) || next.dailyLimit < 1 || next.dailyLimit > 10) throw fail('自主分享每日上限须为 1 到 10 的整数。', 400);
+      if (!Number.isFinite(next.recipientCooldownHours) || next.recipientCooldownHours < 1 || next.recipientCooldownHours > 168) throw fail('自主分享收件人冷却须在 1 到 168 小时之间。', 400);
+      if (!Number.isInteger(next.quietStartHour) || next.quietStartHour < 0 || next.quietStartHour > 23 || !Number.isInteger(next.quietEndHour) || next.quietEndHour < 0 || next.quietEndHour > 23) throw fail('自主分享安静时段须为 0 到 23 的整点。', 400);
       if (input.enabled) { if (!this.recipients().length) throw fail('请先保存已核对的个人或群聊许可名单，再开启自主分享。'); if (this.unresolved().length || this.state().recoveryRequired) throw fail('上次分享结果需要核对；重新开关不会清除未确认记录。'); }
-      write(this.files.policy, { ...policy, enabled: input.enabled, dailyLimit: null });
+      write(this.files.policy, next);
     });
     if (!input.enabled) this.active?.abort.abort(fail('用户关闭了自主分享。'));
     return this.state();
@@ -127,9 +160,17 @@ export class AutonomousShare {
     if(!readFriendInteractionsEnabled(this.stateDir))throw fail('好友互动总开关已关闭，未继续自主分享。');
     const policy = this.policy(), ledger = this.ledger();
     if (!policy.enabled) throw fail('自主分享尚未启用。');
+    if (!isAutomationOn(this.stateDir, 'share')) throw fail('自主分享总开关已关闭。');
     if (this.unresolved(ledger, operationId).length) throw fail('存在未确认的自主分享，已暂停后续发送。');
+    // 2026-12-15 审计：硬上限三件套 —— 安静时段、每日次数、收件人冷却。任何入口都绕不过。
+    if (inQuietHours(shanghaiHour(this.now()), policy.quietStartHour, policy.quietEndHour)) throw fail(`安静时段（${policy.quietStartHour}:00–${policy.quietEndHour}:00）不自主分享。`);
+    const today = day(this.now()), used = ledger.days[today] || 0;
+    if (operationId ? used > policy.dailyLimit : used >= policy.dailyLimit) throw fail(`今天的自主分享上限（${policy.dailyLimit} 次）已用完，未继续分享。`);
+    const cooldownMs = policy.recipientCooldownHours * 3_600_000, nowMs = this.now();
+    const recentShare = ledger.operations.find(item => item.operationId !== operationId && item.recipientId === input.recipientId && processedStatuses.has(item.status) && nowMs - Date.parse(item.startedAt || item.completedAt || '') < cooldownMs);
+    if (recentShare) throw fail(`这位好友在 ${policy.recipientCooldownHours} 小时冷却期内已分享过，本次不重复分享。`);
     const own = operationId && ledger.operations.find(item => item.operationId === operationId);
-    if (own && own.day !== day(this.now())) throw fail('已跨过上海日期，本次预留不转移到新一天，未继续分享。');
+    if (own && own.day !== today) throw fail('已跨过上海日期，本次预留不转移到新一天，未继续分享。');
     if (!this.shareableRecipients().some(item => item.id === input.recipientId)) throw fail('收件人没有可用于原生作品卡片的稳定身份，未继续分享。', 403);
     this.evidence(input);
     const time = this.videoLimits.state();

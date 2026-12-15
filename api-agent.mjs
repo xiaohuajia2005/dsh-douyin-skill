@@ -3,7 +3,7 @@ import path from 'node:path';
 import { normalizeUsage } from './usage-ledger.mjs?v=2';
 import { videoImageParts } from './video-storyboard.mjs';
 import { parseEnv } from 'node:util';
-import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=19';
+import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=21';
 
 export const DEFAULT_QQ_ROOT = 'D:/codex分局/聊天机器人';
 export const DEFAULT_MODEL = 'deepseek-flash';

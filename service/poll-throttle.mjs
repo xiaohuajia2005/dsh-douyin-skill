@@ -15,18 +15,35 @@
 
 export const MAX_READS_PER_POLL = 2;
 
-export function limitReadsPerPoll({ prioritized = [], toRead, cursor = 0, max = MAX_READS_PER_POLL } = {}) {
+export function limitReadsPerPoll({ prioritized = [], toRead, cursor = 0, max = MAX_READS_PER_POLL, urgent = [] } = {}) {
   const total = prioritized.length;
   if (!total) return { ids: new Set(), cursor: 0 };
   // 空轮不推游标：这一轮什么都没读，下轮还要从原处开始，否则会白白跳过会话。
   if (!(toRead instanceof Set) || !toRead.size) return { ids: new Set(), cursor: Number.isInteger(cursor) ? cursor : 0 };
   if (!Number.isInteger(max) || max < 1) throw new TypeError('每轮读取上限须为正整数。');
   const size = Math.min(max, total);
+  const urgentSet = urgent instanceof Set ? urgent : new Set(Array.isArray(urgent) ? urgent : []);
+  const picked = [];
+  const pickedIds = new Set();
+  // 2026-12-15 审计：未读通知/探针命中的会话优先读，不能因为游标位置排在后面而等下一轮。
+  for (const contact of prioritized) {
+    if (picked.length >= size) break;
+    if (urgentSet.has(contact.id) && toRead.has(contact.id)) { picked.push(contact); pickedIds.add(contact.id); }
+  }
   const start = ((Number.isInteger(cursor) ? cursor : 0) % total + total) % total;
-  const rotated = [...prioritized.slice(start), ...prioritized.slice(0, start)];
-  const picked = rotated.filter((contact) => toRead.has(contact.id)).slice(0, size);
+  let nextCursor = start;
+  if (picked.length < size) {
+    const rotated = [...prioritized.slice(start), ...prioritized.slice(0, start)];
+    let lastIndex = -1;
+    for (const contact of rotated) {
+      if (picked.length >= size) break;
+      if (pickedIds.has(contact.id) || !toRead.has(contact.id)) continue;
+      picked.push(contact); pickedIds.add(contact.id);
+      lastIndex = prioritized.findIndex((item) => item.id === contact.id);
+    }
+    // 游标按这一轮实际读到的最后一个非紧急会话往后挪；只读了紧急会话时游标不动。
+    if (lastIndex >= 0) nextCursor = (lastIndex + 1) % total;
+  }
   if (!picked.length) return { ids: new Set(), cursor: start };
-  // 游标按"这一轮实际读到的最后一个"往后挪：只按 start + size 推进会跳过被过滤掉的会话。
-  const lastIndex = prioritized.findIndex((contact) => contact.id === picked[picked.length - 1].id);
-  return { ids: new Set(picked.map((contact) => contact.id)), cursor: ((lastIndex >= 0 ? lastIndex : start) + 1) % total };
+  return { ids: new Set(picked.map((contact) => contact.id)), cursor: nextCursor };
 }

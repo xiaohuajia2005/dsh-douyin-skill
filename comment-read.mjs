@@ -2,13 +2,30 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const COMMENT_READ_VERSION = 'douyin-comment-read-v1';
+export const COMMENT_READ_VERSION = 'douyin-comment-read-v2';
 const VIDEO_ID_PATTERN = /^\d{6,32}$/;
 const AD_PATTERN = /https?:\/\/|加微|加V|代购|刷单|私信我|下单|优惠|代理|返利|领券/i;
 
+// 知识库根目录只认环境变量或默认位置；模型传来的 root 只能是根目录内的相对子目录。
+// 2026-12-15 审计修复：原来 explicit 直接被 path.resolve 接受，模型可以传绝对路径或 UNC 路径，
+// 把原始评论写到任意磁盘位置（并借返回值把本机用户名/绝对目录带回去）。
+const defaultWikiRoot = () => process.env.DOUYIN_WIKI_ROOT || path.join(os.homedir(), '.dsh', 'douyin-wiki');
+
 export function resolveWikiRoot(explicit) {
-  const root = explicit || process.env.DOUYIN_WIKI_ROOT || path.join(os.homedir(), '.dsh', 'douyin-wiki');
-  return path.resolve(String(root));
+  const base = path.resolve(String(defaultWikiRoot()));
+  if (explicit === undefined || explicit === null || explicit === '') return base;
+  if (typeof explicit !== 'string' || explicit.length > 200 || /[\u0000-\u001f\u007f]/.test(explicit)) throw new Error('知识库子目录参数无效。');
+  const raw = explicit.trim();
+  if (!raw) return base;
+  // 绝对路径、UNC（\\server\share、//server/share）与盘符路径一律拒绝。
+  if (path.isAbsolute(raw) || raw.startsWith('\\') || raw.startsWith('/') || /^[A-Za-z]:/.test(raw)) {
+    throw new Error('知识库根目录固定，不接受绝对路径或 UNC 路径。');
+  }
+  const relative = path.normalize(raw);
+  if (relative === '.' || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('知识库子目录必须位于知识库根目录之内。');
+  const target = path.resolve(base, relative);
+  if (target !== base && !target.startsWith(base + path.sep)) throw new Error('知识库子目录必须位于知识库根目录之内。');
+  return target;
 }
 
 export function extractVideoId(value) {
@@ -27,12 +44,48 @@ export function writeRawComment({ root, videoId, data, now = new Date() }) {
   const base = resolveWikiRoot(root);
   const relative = rawCommentRelativePath(videoId, now);
   const target = path.join(base, ...relative.split('/'));
+  if (!target.startsWith(base + path.sep)) throw new Error('写入位置越出知识库根目录。');
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const temporary = `${target}.tmp`;
   fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   fs.renameSync(temporary, target);
-  return { root: base, relative, absolute: target };
+  // 只回报相对路径：绝对路径和知识库根目录不离开本机。
+  return { relative };
 }
+
+// 导航前注入的静音/暂停守卫：拦截自动播放，避免把评论页当成一次"观看"。
+// 作为独立函数传给 page.addInitScript，不能引用模块外层变量。
+export function installMuteGuard() {
+  const stop = (media) => {
+    try {
+      media.muted = true;
+      media.autoplay = false;
+      if (typeof media.pause === 'function') media.pause();
+    } catch { /* 页面媒体元素只读或已移除 */ }
+  };
+  const scan = () => { try { document.querySelectorAll('video,audio').forEach(stop); } catch { /* 文档尚未就绪 */ } };
+  try {
+    const proto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+    if (proto) {
+      Object.defineProperty(proto, 'play', {
+        configurable: true,
+        value: function play() { stop(this); return Promise.resolve(); },
+      });
+    }
+  } catch { /* 改不了原型就靠下面的扫描兜底 */ }
+  try {
+    const start = () => {
+      scan();
+      const observer = new MutationObserver(() => scan());
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+    else start();
+    document.addEventListener('play', (event) => stop(event.target), true);
+  } catch { /* 观察器失败不影响只读文本提取 */ }
+}
+
+export const MUTE_GUARD_SCRIPT = installMuteGuard;
 
 async function settleComments(page) {
   for (let round = 0; round < 4; round += 1) {
@@ -51,8 +104,12 @@ export async function readPublicComments({ browser, url, videoId, limit = 20, wi
   const requested = url || (videoId ? `https://www.douyin.com/video/${videoId}` : null);
   if (!requested) throw new Error('需要作品链接或作品ID。');
   const count = Number.isSafeInteger(limit) ? Math.max(1, Math.min(20, limit)) : 20;
+  // 根目录先验证：传入非法路径时在打开页面前就失败，不留副作用。
+  resolveWikiRoot(wikiRoot);
   const page = await context.newPage();
   try {
+    // 关键：守卫必须在 goto 之前注入，否则页面已经开始自动播放。
+    if (typeof page.addInitScript === 'function') await page.addInitScript(installMuteGuard);
     await page.goto(requested, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     signal?.throwIfAborted();
     const resolvedId = extractVideoId(page.url()) || extractVideoId(requested);
@@ -95,10 +152,10 @@ export async function readPublicComments({ browser, url, videoId, limit = 20, wi
       source: 'dsh-comment-read',
       note: '只读取公开评论区已渲染的文本；没有点赞、回复或修改，也不代表评论完整。',
     };
-    let raw = null;
+    let rawPath = null;
     let rawError = null;
     try {
-      raw = writeRawComment({ root: wikiRoot, videoId: resolvedId, data, now });
+      rawPath = writeRawComment({ root: wikiRoot, videoId: resolvedId, data, now }).relative;
     } catch (error) {
       rawError = error?.message || String(error);
     }
@@ -111,8 +168,8 @@ export async function readPublicComments({ browser, url, videoId, limit = 20, wi
       scanned: data.scanned,
       count: comments.length,
       comments,
-      rawPath: raw ? raw.relative : null,
-      rawFile: raw ? raw.absolute : null,
+      // 只回相对路径：不带本机用户名、盘符或绝对目录。
+      rawPath,
       rawWriteError: rawError,
       note: data.note,
       imageStatus: '文字工具，无画面。',

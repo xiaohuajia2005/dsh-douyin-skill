@@ -1,10 +1,12 @@
 import { readFriendInteractionsEnabled, acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
+import { isAutomationOn } from './automation-switches.mjs';
+import { readMemorySharingPolicy } from './memory-sharing.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=20';
-import { SafetyGate, REDIRECT_NOTE, rejectionText } from './safety-gate.mjs?v=1';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=21';
+import { SafetyGate, REDIRECT_NOTE, rejectionText } from './safety-gate.mjs?v=2';
 import { ownShareNotes } from './share-notes.mjs?v=1';
 import { receivedEventSummary } from './chat-events.mjs?v=1';
 import { followUpCandidate } from './chat/followup.mjs';
@@ -27,7 +29,8 @@ import { createShutdownBudget } from './service/shutdown-budget.mjs';
 import { shutdownAbortError, markBrowserGone, isRecoverableStart } from './service/browser-session.mjs';
 import { recentOutgoingTexts, repeatedTexts, repeatSkipStep, repeatGaveUp } from './service/proactive-repeat.mjs';
 import { greetEligibility, buildGreetMessages, describeGreetSkip, isPlatformNotice } from './service/proactive-context.mjs';
-import { digestRoot, digestDay, readTailLines, collectDayTranscript, normalizeDigestReply, writeDayDigest, readDayDigest, recentDigestLines } from './service/day-digest.mjs?v=1';
+import { digestRoot, digestDay, collectDayTranscript, normalizeDigestReply, writeDayDigest, readDayDigest, recentDigestLines } from './service/day-digest.mjs?v=1';
+import { appendEventLog, eventBodiesEnabled, recentEventLog, readEventLinesForDay } from './service/event-log.mjs';
 import { greetAuditDue, buildGreetAudit, describeGreetAudit, GREET_AUDIT_FILE } from './service/greet-audit.mjs';
 import { localDay, localStamp } from './service/event-time.mjs';
 import { takeRescanRequest, restoreRescanRequest, recordRescan } from './service/run-marker.mjs';
@@ -81,10 +84,8 @@ function nativeEmojiEnabled(stateDir) {
 function save(file, value) { fs.mkdirSync(path.dirname(file), { recursive: true }); const temporary = `${file}.${process.pid}.tmp`; fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 }); fs.renameSync(temporary, file); }
 function initialize(file, value) { fs.mkdirSync(path.dirname(file), { recursive: true }); let descriptor; try { descriptor = fs.openSync(file, 'wx', 0o600); } catch (error) { if (error.code === 'EEXIST') return; throw error; } try { fs.writeFileSync(descriptor, JSON.stringify(value, null, 2)); } finally { fs.closeSync(descriptor); } }
 function recentEvents(file) {
-  if (!fs.existsSync(file)) return [];
-  const descriptor = fs.openSync(file, 'r');
-  try { const size = fs.fstatSync(descriptor).size; const length = Math.min(size, 65_536); const buffer = Buffer.alloc(length); fs.readSync(descriptor, buffer, 0, length, size - length); const lines = buffer.toString('utf8').split('\n'); if (size > length) lines.shift(); return lines.filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } }).slice(-30).map((event) => ({ ...event, localAt: event.localAt ?? localStamp(event.at), day: event.day ?? localDay(event.at) })); }
-  finally { fs.closeSync(descriptor); }
+  // 2026-12-15 审计：活动文件轮转后，最近 30 条要能把上一份归档补上。
+  return recentEventLog(file, 30).map((event) => ({ ...event, localAt: event.localAt ?? localStamp(event.at), day: event.day ?? localDay(event.at) }));
 }
 
 function maintenanceActive(stateDir){try{const value=load(path.join(stateDir,'friend-interactions-policy.json'),{version:1,enabled:true});return value?.version===1&&value.enabled===true&&fs.existsSync(path.join(stateDir,'friend-interactions-settings.guard'));}catch{return false;}}
@@ -185,6 +186,8 @@ export class ChatService {
     this.lastTrendsCheckAt = 0;
     const memoryDefaults = { enabled: true, extractEvery: 6, maxFactsPerContact: 48, forgetAfterDays: 60 };
     this.memorySettings = { ...memoryDefaults, ...(load(path.join(stateDir, 'memory-star-settings.json'), memoryDefaults) || {}) };
+    this.memorySharePolicy = readMemorySharingPolicy({ stateDir });
+    if (this.agent && typeof this.agent === 'object') this.agent.memorySharePolicy = this.memorySharePolicy;
     this.memory = new MemoryStar({ file: path.join(stateDir, 'memory-star.json'), summaryFile: path.join(stateDir, 'memory-star.md'), htmlFile: path.join(stateDir, 'memory-star.html'), maxFactsPerContact: this.memorySettings.maxFactsPerContact, forgetAfterDays: this.memorySettings.forgetAfterDays });
     this.backfillFile = path.join(stateDir, 'memory-backfill.json');
     this.lastProactiveCheckAt = 0;
@@ -280,8 +283,8 @@ export class ChatService {
     const at = new Date().toISOString();
     // localAt/day 是给人读的：面板回填最近 30 条事件时横跨两天，只有裸 ISO 会被当成同一场会话。
     const event = redact({ at, localAt: localStamp(at), day: localDay(at), type, ...value }, [this.config?.apiKey]);
-    fs.mkdirSync(this.stateDir, { recursive: true });
-    fs.appendFileSync(this.logFile, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+    // 2026-12-15 审计：按日/按大小轮转压缩、过期清理；消息正文默认不落盘（只留长度与摘要）。
+    appendEventLog(this.logFile, event, { now: Date.parse(at), includeBodies: eventBodiesEnabled(process.env) });
     this.events.push(event); if (this.events.length > 100) this.events.shift();
   }
   persist() { if (this.ownershipLost) throw new Error('回复进程已失去锁，未覆盖其他入口的水位。'); if (this.runId) this.assertOwned(); save(this.watermarkFile, this.watermarks); }
@@ -499,7 +502,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=31').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=32').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {
@@ -967,6 +970,7 @@ export class ChatService {
   async begin(schedule, externalSignal) {
     this.clearReplyQualifications();
     if(!readFriendInteractionsEnabled(this.stateDir))throw new Error('好友互动总开关已关闭，未启动私信回复。');
+    if (!isAutomationOn(this.stateDir, 'reply')) throw new Error('私信自动回复总开关已关闭，未启动私信回复。');
     if (!this.config?.apiKey && typeof this.agent.replyProvider !== 'function') throw new Error('没有找到 DeepSeek API Key。');
     this.acquire();
     this.policy = validatePolicy(load(this.policyFile, this.policy));
@@ -1444,7 +1448,7 @@ export class ChatService {
     const root = digestRoot();
     const previous = readDayDigest({ root, day });
     const done = new Map((previous?.contacts || []).map(item => [item.key, item]));
-    const transcripts = collectDayTranscript(readTailLines(this.logFile), { day });
+    const transcripts = collectDayTranscript(readEventLinesForDay(this.logFile, day), { day });
     if (!transcripts.length) return null;
     const contacts = [];
     let generated = 0, missing = 0, degraded = false;
@@ -1672,6 +1676,10 @@ export class ChatService {
     const defaults = { version: 1, enabled: true, perContactPerDay: 1, quietStartHour: 23, quietEndHour: 8, minIdleHours: 2, maxMessages: 2, minGapMinutes: 20, failureCooldownMinutes: 20, failureTriage: true };
     const cfg = { ...defaults, ...(load(this.proactiveFile, defaults) || {}) };
     if (cfg.version !== 1 || cfg.enabled !== true) return;
+    if (!isAutomationOn(this.stateDir, 'greet')) return;
+    // 2026-12-15 审计：主动问候按场景关闭（replyPending=接对方未回的一句 / greet=普通问候 / staleGreet=沉默太久重新开口）。缺省都开，保持旧行为。
+    const rawScenes = cfg.scenes && typeof cfg.scenes === 'object' && !Array.isArray(cfg.scenes) ? cfg.scenes : {};
+    const sceneOn = { replyPending: rawScenes.replyPending !== false, greet: rawScenes.greet !== false, staleGreet: rawScenes.staleGreet !== false };
     if (!readFriendInteractionsEnabled(this.stateDir)) return;
     const policy = validatePolicy(load(this.policyFile, this.policy));
     if (!policy.enabled) return;
@@ -1717,6 +1725,8 @@ export class ChatService {
       const platformNotice = last.sender === 'incoming' && isPlatformNotice(last.text);
       const eligibility = greetEligibility({ sender: platformNotice ? 'outgoing' : last.sender, at: lastAt, now, minIdleHours: cfg.minIdleHours, catchUpMaxAgeHours: catchUpHours });
       if (!eligibility.ok) { this.noteProactiveSkip(contact.id, describeGreetSkip(eligibility, { sender: last.sender, stamp: localStamp(lastAt), precision: last.dateEvidence?.precision })); continue; }
+      const sceneKey = eligibility.code === 'stale-incoming' ? 'staleGreet' : last.sender === 'incoming' ? 'replyPending' : 'greet';
+      if (!sceneOn[sceneKey]) { this.noteProactiveSkip(contact.id, sceneKey === 'replyPending' ? '接对方未回消息的主动问候已按场景关闭。' : sceneKey === 'staleGreet' ? '沉默太久重新开口的主动问候已按场景关闭。' : '普通主动问候已按场景关闭。'); continue; }
       // stale-incoming：对方最后一条已超补答窗口。不再等回音，改为换话题重新开口。
       candidates.push({ contact, messages, lastAt: Date.parse(last.sentAt || last.timestamp || '') || 0, staleIncoming: eligibility.code === 'stale-incoming' });
     }
@@ -1981,7 +1991,8 @@ export class ChatService {
   }
   async poll() {
     if (!this.running) return;
-    if(!readFriendInteractionsEnabled(this.stateDir)){const maintenance=maintenanceActive(this.stateDir);this.stop({preservePending:maintenance,reason:maintenance?'settings-update':'master-off'});return;}
+    const replySwitchOn = isAutomationOn(this.stateDir, 'reply');
+    if(!readFriendInteractionsEnabled(this.stateDir) || !replySwitchOn){const maintenance=maintenanceActive(this.stateDir);this.stop({preservePending:maintenance,reason:replySwitchOn?'settings-update':'master-off'});return;}
     if (this.busy) { this.pollRequested = true; return; }
     this.assertOwned();
     this.pollRequested = false; this.busy = true; const signal = this.abort.signal;
@@ -1990,34 +2001,41 @@ export class ChatService {
       this.safety.clearExpired();
       // 日报是后台活：不 await，别让这轮的两三次模型调用堵住回复。内部自带 10 分钟节流和并发锁。
       void this.maybeBuildDayDigest(signal).catch(() => {});
-      const prioritized = [...this.policy.allowlist].sort((left, right) => Number(this.incomingPriority.has(right.id)) - Number(this.incomingPriority.has(left.id))).filter(item => !this.safety.pausedUntil(item.id));
-      const dueBacklog=new Set(prioritized.filter(contact=>this.autoDue(this.watermarks.contacts[contact.id])).map(contact=>contact.id));
-      let toRead = new Set(prioritized.map(contact => contact.id));
+      const baseList = [...this.policy.allowlist].filter(item => !this.safety.pausedUntil(item.id));
+      const dueBacklog = new Set(baseList.filter(contact => this.autoDue(this.watermarks.contacts[contact.id])).map(contact => contact.id));
+      let toRead = new Set(baseList.map(contact => contact.id));
       // 2026-11-21：补答回读——每 10 分钟把全部许可会话重读一遍，避免已读但未回的尾巴被 unread 探测跳过。
       const catchUpDue = !this.lastCatchUpAt || Date.now() - this.lastCatchUpAt >= 10 * 60_000;
       if (catchUpDue) this.lastCatchUpAt = Date.now();
-      if (!catchUpDue && typeof this.browser.unreadCounts === 'function') {
-        const now = Date.now(), fullScan = !this.lastFullScanAt || now - this.lastFullScanAt >= this.fullScanIntervalMs;
-        if (fullScan) { this.lastFullScanAt = now; this.unreadProbeUnavailable = false; }
-        else if (this.unreadProbeUnavailable) { if(!dueBacklog.size)return;toRead=dueBacklog; }
-        else {
+      // 2026-12-15 审计（P1 轮询延迟）：未读通知（subscribeIncoming）与轻量 DOM 探针是主要触发源。
+      // 探针可用时，只对命中未读/通知优先/到点待补答的会话做完整身份与水位读取；
+      // 不再因为「距上次全量 60 秒」就周期性把所有会话读一遍。探针不可用才退回 fullScanIntervalMs 节流的全量读取。
+      const urgent = new Set([...this.incomingPriority, ...dueBacklog]);
+      if (!catchUpDue) {
+        let probeOk = false;
+        if (typeof this.browser.unreadCounts === 'function') {
           try {
-            const hints = await this.browser.unreadCounts(prioritized.map(contact => contact.id), { signal });
-            if (hints.available === true && hints.counts && typeof hints.counts === 'object') {
-              this.unreadProbeUnavailable = false;
-              const unread = new Set(Object.entries(hints.counts).filter(([, count]) => Number(count) > 0).map(([id]) => id));
-              toRead = new Set([...this.incomingPriority, ...unread, ...dueBacklog]);
-              if (!toRead.size) return;
-            } else { this.lastFullScanAt = now; this.unreadProbeUnavailable = true; }
-          } catch { this.lastFullScanAt = now; this.unreadProbeUnavailable = true; }
+            const hints = await this.browser.unreadCounts(baseList.map(contact => contact.id), { signal });
+            if (hints?.available === true && hints.counts && typeof hints.counts === 'object') {
+              probeOk = true; this.unreadProbeUnavailable = false;
+              for (const [id, count] of Object.entries(hints.counts)) if (Number(count) > 0) urgent.add(id);
+              toRead = new Set(urgent);
+            } else this.unreadProbeUnavailable = true;
+          } catch { this.unreadProbeUnavailable = true; }
+        } else this.unreadProbeUnavailable = true;
+        if (!probeOk) {
+          const now = Date.now(), fullScan = !this.lastFullScanAt || now - this.lastFullScanAt >= this.fullScanIntervalMs;
+          if (fullScan) { this.lastFullScanAt = now; this.unreadProbeUnavailable = false; }
+          else { if (!dueBacklog.size) return; toRead = dueBacklog; }
         }
-      }
-      // 2026-11-28：一次 poll 连着读 4 个会话时，聊天窗口锁会被独占 30 秒以上（实测单次
-      // 36 秒、100 秒采样里 72% 时间锁被占），用户手动操作全在排队，表现就是"点什么都卡"。
-      // 每轮最多读 2 个并按游标轮转：全部会话仍能在几十秒内覆盖一遍，远快于 10 分钟补答周期，
-      // 但单次占用压到十几秒以内，用户操作最多等一两个会话的时间，而不是等一整轮。
+        if (!toRead.size) return;
+      } else this.unreadProbeUnavailable = false;
+      // 命中会话排在前面：即使其它会话正在轮转，新消息也不排在后面等下一轮。
+      const prioritized = [...baseList].sort((left, right) => Number(urgent.has(right.id)) - Number(urgent.has(left.id)));
+      // 2026-11-28：一次 poll 连着读 4 个会话时，聊天窗口锁会被独占 30 秒以上，用户手动操作全在排队。
+      // 每轮最多读 2 个并按游标轮转；紧急命中优先，单次占用压到十几秒以内。
       {
-        const limited = limitReadsPerPoll({ prioritized, toRead, cursor: this.pollCursor });
+        const limited = limitReadsPerPoll({ prioritized, toRead, cursor: this.pollCursor, urgent });
         this.pollCursor = limited.cursor;
         if (!limited.ids.size) return;
         toRead = limited.ids;

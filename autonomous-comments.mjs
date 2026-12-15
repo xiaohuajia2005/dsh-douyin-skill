@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { acquireStateLock, processAlive as alive } from './service/state-lock.mjs';
+import { isAutomationOn } from './automation-switches.mjs';
 
 // 内容不合规不是运行故障：调用方应跳过本次评论，而不是终止整场自主观看。
 export const COMMENT_CONTENT_REJECTED = 'COMMENT_CONTENT_REJECTED';
@@ -110,6 +111,7 @@ export class AutonomousComments {
   allowed(input, { signal, watchRunId, operationId, sessionId } = {}) {
     signal?.throwIfAborted(); if (this.closed) throw fail('此入口已关闭，停止自主评论。');
     const policy = this.policy(), ledger = this.ledger(); if (!policy.enabled) throw fail('自主评论尚未启用。');
+    if (!isAutomationOn(this.stateDir, 'comment')) throw fail('自动评论总开关已关闭。');
     if (this.unresolved(ledger, operationId).length) throw fail('存在未确认评论，已暂停后续发布。');
     const time = this.videoLimits.state();
     if (!time.allowed || time.session?.status !== 'active' || !identifier(time.session?.id) || sessionId && time.session.id !== sessionId) throw fail(time.reason || '有限视频轮次已变化，未继续评论。');

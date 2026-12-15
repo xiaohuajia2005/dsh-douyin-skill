@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.4.59（2026-12-15 审计加固）
+
+- **止损：四类自动外发独立总开关。** 新增 `automation-switches.mjs`（`reply/share/comment/greet`，文件缺失默认开、损坏全关）与 CLI `automation-switch.mjs`；`chat-service.begin/poll/runProactiveChat`、`autonomous-share.allowed`、`autonomous-comments.allowed`、`friend-interactions.reconcile` 全部接入。自主分享恢复硬上限：每日默认 3 次（1–10）、同一收件人默认 24 小时冷却（1–168）、默认 23–8 点安静时段；旧配置缺字段按默认值补齐。
+- **一次性人工确认令牌。** 新增 `service/approval-tokens.mjs` 与 CLI `approve-action.mjs`（10 分钟过期、上限 60 分钟、单次消费、不匹配不消耗、损坏 fail-closed）；`core.mjs` 的转发作品、启动私信服务、写跨应用共享记忆先校验令牌，`humanAuthorized: true` 只在令牌核对通过后传入。
+- **P0 状态迁出插件目录。** 新增 `service/state-relocation.mjs` 与 `migrate-state.mjs`（预览/`--apply`/`--status`/`--rollback`）：复制到临时目录 → 核对文件数与大小、关键文件 sha256 → 写迁移标记 → rename → 原子写 `runtime-location.json`；失败回滚、旧目录保留、目标非空拒绝覆盖。`dsh-plugin.apply()` 启动早期自动迁移一次。
+- **日志轮转与脱敏。** 新增 `service/event-log.mjs`：`chat-events` / `chat-safety-audit` / `comment-events` 按日或超过 8MB 轮转为 `.jsonl.gz`，默认保留 14 天（审计 30 天）、最多 120 份；消息正文（`text/draft/content/body/samples/repeated`）默认替换为长度 + sha256 前 12 位，`DOUYIN_LOG_MESSAGE_BODY=1` 可显式保留。`day-digest` / `daily-report` / 面板最近事件读取兼容归档。
+- **`douyin_comment_read` 修复（v2）。** 模型只能传知识库根目录内的相对子目录（拒绝绝对路径、UNC、盘符、`..`）；返回值只给相对路径，不再暴露本机绝对目录/用户名；`page.addInitScript` 在 `goto` 之前注入静音/暂停守卫；调用前纳入观看时段与额度检查；工具参数移除 `root` 随意路径能力。工具定义缓存戳同步。
+- **P1 轮询改为未读通知/轻量 DOM 探针触发。** 探针可用时只对未读命中、通知优先、到点待补答的会话做完整身份与水位读取，命中会话插队优先读（`limitReadsPerPoll` 新增 `urgent`）；不再每 60 秒无差别全量读；探针不可用时才按 `fullScanIntervalMs` 节流回退，10 分钟补答回读保留。
+- **P1 跨应用记忆权限。** 新增 `memory-sharing.mjs` + `state/memory-sharing-policy.json`：默认只共享提炼后的确认事实；原始 QQ 群历史必须逐来源显式 opt-in；敏感来源（private / internal-reference / visibility private）一律不进私信提示词；策略损坏 fail-closed。
+- **P1 合规口径统一。** `config/behavior.json` 新增 `disclosure`（本人授权数字分身定位、不主动声明是 AI、被问如实说明、不冒充真人），私信、主动问候、公开评论三处提示词统一引用；主动问候新增按场景开关 `scenes.replyPending / greet / staleGreet`。
+- **卸载退出码只清本插件的清理错误。** `ownCleanupExitCode({before,after,cleanupFailed})` 仅当卸载前退出码干净（未设置或 0）且清理失败把退出码变成非零时归零；卸载前已是非零不再无条件清掉。
+- **仓库与依赖。** `package.json` 版本 1.4.59、`repository/homepage/bugs` 对齐实际 `origin`、`package-lock.json` 同步；移除未使用的 `@playwright/cli` 与 `@playwright/mcp`，改为直接依赖稳定版 `playwright-core@1.64.1`（此前两者传递的是 `1.64.0-alpha`），`npm audit --omit=dev` 0 漏洞；README 安装版本/测试数更新。
+- **测试 843 → 884（新增 7 个测试文件、41 条）。** `approval-tokens`(6)、`state-relocation`(7)、`event-log`(6)、`automation-switches` 含分享硬上限(7)、`memory-sharing`(6)、`comment-read-guard`(5)、`own-cleanup-exit-code`(4)。全量 884 绿。
+
 ## 1.4.58（2026-12-14）
 
 - **对方明说要感想，我们却回「只看了封面」。** 阿瓦达啃大瓜 12-14：21:19 对方分享一条作品，按"没要求就看封面"只读了卡片；21:53 对方追问「你看了这个视频吗，有什么感想吗？」并同时发了个表情。三处同时把深读挡住——① `asksAboutMedia` 只认紧挨着的「看了吗」，「看了这个视频吗」一个分支都不命中；② 待深读窗口只有 10 分钟，34 分钟早过期；③ 同批带表情，让「这轮没有附件」这个前提不成立，整段深读检查被跳过。最后只能回「说实话只看了封面，机器人泡面这个设定挺对我胃口的」——把内部读取范围讲给了对方。

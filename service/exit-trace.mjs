@@ -49,6 +49,20 @@ export function staleExitCode(value) {
   return code === undefined || code === 0 ? undefined : code;
 }
 
+// 2026-12-15 审计：卸载时不要把所有非零 process.exitCode 无条件归零。
+// 只在「退出码是本次卸载收尾期间由插件自己的清理步骤置上的」才认作本插件的清理错误并归零；
+// 卸载前就存在的非零退出码属于宿主或会话期间其他来源，只记录、不动它。
+export function ownCleanupExitCode({ before, after, cleanupFailed = false } = {}) {
+  const beforeCode = normalizeExitCode(before);
+  const afterCode = normalizeExitCode(after);
+  if (cleanupFailed !== true) return undefined;
+  if (afterCode === undefined || afterCode === 0) return undefined;
+  // 只有卸载前退出码是干净的（未设置或 0）时才归因于本插件的清理失败；
+  // 卸载前已经是非零（宿主或会话期间别人设上的）就不动它，避免掩盖真正的错误。
+  if (beforeCode !== undefined && beforeCode !== 0) return undefined;
+  return afterCode;
+}
+
 function writeLine(file, line, maxBytes) {
   try {
     let size = 0;

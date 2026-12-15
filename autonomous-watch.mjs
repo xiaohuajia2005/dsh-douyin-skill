@@ -5,10 +5,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ApiAgent, redact, watchDecisionMessages, parseWatchDecision } from './api-agent.mjs?v=13';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { acquireStateLock, processAlive as alive } from './service/state-lock.mjs';
-import { AutonomousShare, isSharePreflightNotSent } from './autonomous-share.mjs?v=9';
-import { AutonomousComments, isCommentContentRejection } from './autonomous-comments.mjs?v=11';
-import { PublicCommentAgent } from './public-comment-agent.mjs?v=10';
-import { DailyReport } from './daily-report.mjs?v=11';
+import { appendEventLog } from './service/event-log.mjs';
+import { AutonomousShare, isSharePreflightNotSent } from './autonomous-share.mjs?v=10';
+import { AutonomousComments, isCommentContentRejection } from './autonomous-comments.mjs?v=12';
+import { PublicCommentAgent } from './public-comment-agent.mjs?v=11';
+import { DailyReport } from './daily-report.mjs?v=12';
 
 import { WatchOptions } from './watch-options.mjs';
 import { UsageLedger } from './usage-ledger.mjs?v=2';
@@ -305,7 +306,7 @@ export class AutonomousWatch {
   }
   // 2026-11-22：把每次评论跳过原因追加成日志，事后能统计为什么经常失败；写失败不影响观看。
   recordCommentEvent(rule, message, extra = {}) {
-    try { fs.appendFileSync(path.join(this.stateDir, 'comment-events.jsonl'), JSON.stringify({ at: new Date(this.now()).toISOString(), rule, message, ...extra }) + '\n'); } catch { /* 诊断日志失败不改变观看流程。 */ }
+    try { const at = new Date(this.now()).toISOString(); appendEventLog(path.join(this.stateDir, 'comment-events.jsonl'), { at, rule, message, ...extra }, { now: Date.parse(at), retentionDays: 30 }); } catch { /* 诊断日志失败不改变观看流程。 */ }
   }
   viewing(evidenceId, from, to, startedAt, sampleId) {
     if (!this.personaMemory.recordViewing) return null;

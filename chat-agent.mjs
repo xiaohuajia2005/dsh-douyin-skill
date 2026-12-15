@@ -143,7 +143,7 @@ function sharedReplyContext(agent, messages, snapshot) {
   } catch { recalled = { unavailable: true }; }
   const entries = [], seen = new Set(); let remaining = 7_000;
   for (const item of recalled?.entries || []) {
-    if (!isChatShareableMemory(item) || seen.has(`${item.origin}:${item.id}`)) continue;
+    if (!isChatShareableMemory(item, agent.memorySharePolicy) || seen.has(`${item.origin}:${item.id}`)) continue;
     const row = { origin: item.origin, status: item.status, role: item.metadata?.role || null,
       createdAt: item.createdAt, updatedAt: item.updatedAt,
       content: redact(scrubMemoryText(item.content.slice(0, 1_200)), [agent.config.apiKey]) };

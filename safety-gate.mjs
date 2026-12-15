@@ -23,6 +23,7 @@
 // ============================================================
 import fs from 'node:fs';
 import path from 'node:path';
+import { appendEventLog } from './service/event-log.mjs';
 
 export const SAFETY_POLICY_FILE = 'chat-safety-policy.json';
 export const SAFETY_STATE_FILE = 'chat-safety-state.json';
@@ -530,8 +531,7 @@ export class SafetyGate {
   // 审计只追加，不定时重写；超过上限再整体裁剪一次。
   audit(entry) {
     try {
-      fs.mkdirSync(path.dirname(this.auditFile), { recursive: true });
-      fs.appendFileSync(this.auditFile, JSON.stringify(entry) + '\n', { mode: 0o600 });
+      appendEventLog(this.auditFile, entry, { now: Number.isFinite(Date.parse(entry?.at)) ? Date.parse(entry.at) : this.now(), retentionDays: 30 });
       this.auditWrites += 1;
       if (this.auditWrites % 50 !== 0) return;
       const limit = Number(this.policy().auditMaxEntries) || SAFETY_LIMITS.auditMaxEntries;

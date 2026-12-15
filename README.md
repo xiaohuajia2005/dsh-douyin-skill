@@ -4,7 +4,7 @@
 
 它在本机 Microsoft Edge 里真实操作抖音网页版，把「看视频」和「回私信」拆成两条互不阻塞的常驻服务，中间用**人格卡 + 长期记忆 + 梗库 + 平台证据**四层约束模型输出。设计目标不是「回得快」，而是**回得像这个人，并且不会编造自己没做过的事**。
 
-> v1.4.13 ｜ 383 项单元测试 ｜ MIT ｜ 第三方适配，非 DeepSeek 官方发行版
+> v1.4.59 ｜ 884 项单元测试 ｜ MIT ｜ 第三方适配，非 DeepSeek 官方发行版
 
 ---
 
@@ -71,14 +71,14 @@
 
 ## 工程亮点
 
-### 383 项单元测试护栏
+### 884 项单元测试护栏
 
-`node --test` 起跑，零第三方断言库，38 个测试文件覆盖浏览器层以上的全部纯逻辑：状态锁自愈、收据裁剪、可见性判定、梗库边界、补答让路规则、诊断映射、打包白名单、隐私红线。
+`node --test` 起跑，零第三方断言库，87 个测试文件覆盖浏览器层以上的全部纯逻辑：状态锁自愈、收据裁剪、可见性判定、梗库边界、补答让路规则、诊断映射、打包白名单、隐私红线，以及 2026-12-15 审计加固（一次性人工确认令牌、状态目录原子迁移、四类自动外发独立开关、事件日志轮转与正文脱敏、评论读取路径约束与静音守卫）。
 
 ```powershell
 npm test
-# # tests 383
-# # pass 383
+# # tests 884
+# # pass 884
 # # fail 0
 ```
 
@@ -121,13 +121,13 @@ npm test
 **插件版（推荐）**——DSH Desktop 打开「应用 → 桌面插件」，填写包名：
 
 ```
-dsh-douyin-browser-local@1.4.13
+dsh-douyin-browser-local@1.4.59
 ```
 
 装完**完全退出并重新打开**同一份 DSH。Web profile 也可用命令行：
 
 ```powershell
-dsh plugin --profile web add dsh-douyin-browser-local@1.4.13
+dsh plugin --profile web add dsh-douyin-browser-local@1.4.59
 ```
 
 **源码版**——先克隆，再在仓库根目录安装：
@@ -138,7 +138,7 @@ dsh plugin --profile web add dsh-douyin-browser-local@1.4.13
 git -c http.sslBackend=openssl clone https://github.com/xiaohuajia2005/dsh-douyin-skill.git
 cd dsh-douyin-skill
 sh git-setup.sh                                # 固化本机 git 配置，见下
-pnpm install --frozen-lockfile
+npm ci
 $dshInstallDirectory = 'C:\Apps\DSH Desktop'   # 换成实际安装目录
 .\install-native.ps1 -DshRoot $dshInstallDirectory             # 只检查，不改配置
 .\install-native.ps1 -DshRoot $dshInstallDirectory -Install    # 确认无误后再装
@@ -169,6 +169,10 @@ npm test
 ## 数据与隐私
 
 - 全部运行时数据在 **`~/.dsh/douyin-browser/`**，与源码仓库完全分离，已在 `.gitignore` 中排除。
+- **状态目录位置（2026-12-15 起）**：运行状态默认从插件安装目录的 `state/` 原子迁移到 `~/.dsh/douyin-browser/state`，位置记录在 `~/.dsh/douyin-browser/runtime-location.json`；升级/重装插件不丢水位、许可名单与发送收据。旧 `state/` 保留不删，回滚只需 `node migrate-state.mjs --rollback`。
+- **自动外发独立总开关**：回复 / 分享 / 评论 / 主动问候四类各自独立，状态文件 `state/automation-switches.json`（损坏按全关处理）。查看或切换：`node automation-switch.mjs`、`node automation-switch.mjs off`、`node automation-switch.mjs on reply`。
+- **一次性人工确认**：转发作品、启动私信自动回复、写跨应用共享记忆这三类工具调用需要本机终端先签发 10 分钟有效、用一次即废的令牌：`node approve-action.mjs forward --recipient conv:<64位>` / `chat-start` / `memory-write`；模型无法自行签发。
+- **事件日志**：按日或超过 8MB 轮转为 `chat-events.<日期>.<序号>.jsonl.gz`，默认保留 14 天、最多 120 份；消息正文默认不落盘（只记长度与摘要），需要保留正文做日报/风格学习时显式设置 `DOUYIN_LOG_MESSAGE_BODY=1`。
 - 仓库内不含登录态、Cookie、聊天记录或数据库文件；`.env` 与 `*.local.json` 不入库。唯一例外是 `media/settings.local.json`——只有 `enabled` / `backend` 两个字段的默认值，无隐私。
 - 主模型 Key 由宿主或设置页管理，不写入源码、不回显。
 - 内容安全守门的审计在 `state/chat-safety-audit.jsonl`，只记风险等级、类型化理由与命中来源，**不落对方原话**；判定标准与关键词表在代码里，不接受「改一行 JSON 削弱防护」。运营文案（拒绝语、冻结时长、失败策略）可在 `state/chat-safety-policy.json` 覆盖，缺省用代码默认值。
