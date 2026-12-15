@@ -90,7 +90,7 @@ export function createNativeSettingsRoute({ getController, getComments, getRepor
         case '/spark/resolve': value = await (await getSpark()).resolve(input, { explicit: true }); break;
         case '/comments/configure': value = await (await getComments()).configure(input, { explicit: true }); break;
         case '/comments/resolve': value = await (await getComments()).resolve(input, { explicit: true }); break;
-        case '/share/configure': if(getFriends){if(Object.keys(input).some(key=>!['enabled','dailyLimit'].includes(key)))throw Object.assign(new Error('好友互动只接受总开关。'),{status:400});await(await getFriends()).configure({enabled:input.enabled},{explicit:true});value=(await getShare()).state();}else value=await(await getShare()).configure(input,{explicit:true});break;
+        case '/share/configure': value = await (await getShare()).configure(input, { explicit: true }); break;
         case '/share/resolve': value = await (await getShare()).resolve(input, { explicit: true }); break;
         case '/chat/contacts': empty(input); value = await (await getChat()).listContacts({ signal: AbortSignal.timeout(45_000) }); break;
         case '/chat/unanswered/resolve': { if(!getFriends)throw Object.assign(new Error('好友互动模块尚未加载。'),{status:503});if(Object.keys(input).some(key=>!['recordIds','snapshot'].includes(key)))throw Object.assign(new Error('待处理消息只接收记录标识和当前快照。'),{status:400});const chat=await getChat();value={...await(await getFriends()).resolveUnanswered(input),unanswered:await chat.unanswered()};break; }
@@ -98,9 +98,20 @@ export function createNativeSettingsRoute({ getController, getComments, getRepor
           if (Object.keys(input).some(key => !['recipientIds', 'dailyReplyLimit', 'allowConversationOnly', 'groupMentionNames'].includes(key))) throw Object.assign(new Error('私信设置只接收许可名单、每日上限、本人会话授权和群聊响应昵称。'), { status: 400 });
           value = getFriends?await(await getFriends()).configureContacts(input):await(await getChat()).configure(input);break;
         }
-        case '/chat/start': empty(input);if(getFriends){await(await getFriends()).configure({enabled:true},{explicit:true});value=(await getChat()).state();}else value=await startChat();break;
+        case '/chat/start': {
+          empty(input);
+          const chat = await getChat();
+          if (typeof chat.enableReply !== 'function') throw Object.assign(new Error('回复服务尚未就绪。'), { status: 503 });
+          await chat.enableReply();
+          value = await chat.state();
+          if (modelSettings.state().configured) {
+            try { const started = await startChat(); value = started && typeof started === 'object' ? started : await chat.state(); }
+            catch (error) { value = { ...(await chat.state()), startDeferred: true, message: error.message || String(error) }; }
+          }
+          break;
+        }
         case '/chat/prepare': empty(input); if(!getFriends)throw Object.assign(new Error('好友互动模块尚未加载。'),{status:503}); value=await(await getFriends()).prepareChat(); break;
-        case '/chat/stop': empty(input);if(getFriends){await(await getFriends()).configure({enabled:false},{explicit:true});value=(await getChat()).state();}else value=await(await getChat()).stop();break;
+        case '/chat/stop': empty(input); value = await (await getChat()).stop({ revoke: true, reason: 'user-stop' }); break;
         case '/chat/resolve': if (Object.keys(input).length !== 1 || typeof input.recipientId !== 'string') throw Object.assign(new Error('只接受已核对的许可联系人。'), { status: 400 }); value = getFriends ? await (await getFriends()).resumeContact(input.recipientId) : await (await getChat()).resumeContact(input.recipientId); break;
         case '/media/configure': {
           if (Object.keys(input).some(key => !['enabled', 'backend'].includes(key)) || typeof input.enabled !== 'boolean' || !['local-whisper', 'mimo', 'minimax'].includes(input.backend)) throw Object.assign(new Error('音频只接收开关和有效后端。'), { status: 400 });

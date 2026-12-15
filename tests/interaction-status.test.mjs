@@ -134,3 +134,14 @@ test('P10 只有一个会话被漏掉也算异常：最新那个还新鲜，老�
   assert.equal(presence.online, false, '单条会话被长期漏掉要看得见');
   assert.equal(presence.label, '消息检查延迟');
 });
+
+test('P11 好友互动总开关关闭不再把回复判成离线（2026-12-15 第四轮）', () => {
+  const presence = interactionPresence({
+    chat: chat({ contacts: [contact('conv:a')] }),
+    modelReady: true,
+    now: NOW,
+    friend: { policy: { enabled: false }, enabled: false, status: 'disabled' },
+  });
+  assert.equal(presence.online, true, '回复轮询只认 reply 总开关 + chat-policy.enabled');
+  assert.equal(presence.label, '在线 · 等待消息');
+});

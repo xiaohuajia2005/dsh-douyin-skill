@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.4.62（2026-12-15 回复轮询与主动发起拆分：令牌只拦模型高危动作）
+
+- **令牌只拦模型可调用的高危动作**，不再拦日常自动运营：保留 `douyin_forward_video`、`douyin_chat_start`、通用 `memory-write`、策略/白名单修改（仅本机入口）与跨收件人/QQ 原始历史写入的人工令牌；白名单内回复、当前好友画像/会话记忆更新（scoped）、自动观看记兴趣、策略范围内的分享/评论/问候按本地开关 + 每日上限 + 冷却 + 安静时段 + 收件人隔离自动执行。`douyin_chat_start` 仍先消费 `chat-start` 令牌再 `chat.start`，无 `humanAuthorized:true` 硬传；`douyin_forward_video` 仍在令牌核对通过后才传 `humanAuthorized:true`。
+- **回复轮询与主动发起拆分。** 新增 `service/reply-gate.mjs`（只读 `automation-switches.reply` + `chat-policy.json` 的 `enabled` 与名单）与 `reply-daemon.mjs`（插件级守护）：开 reply 只需 reply 总开关 + `chat-policy.enabled`，不再要求 `friend-interactions-policy.enabled`；重启/掉线后守护按配置自动恢复 `chat.start({schedule:true})`，不消耗也不要求人工令牌。`FriendInteractions` 只负责主动发起/定时 `chat.start`，默认关闭（策略文件缺失按关闭处理），去掉 `chat-start` 令牌消费、去掉自主分享联动、关闭时不再停掉回复服务或自主分享。`chat-service.mjs` 全部去 `readFriendInteractionsEnabled` 门控（回复资格、发送授权、群视频、维护恢复、主动问候、问候审计、轮询）。
+- **`chat-policy.enabled` 改为用户许可而非运行标志。** `stop()/release()/begin()` 失败不再把它清零（维护/总开关关闭后仍可在重启后自动恢复）；只有显式停止（设置页 `/chat/stop` 或模型 `douyin_chat_stop`，`stop({revoke:true})`）才置回 false。`configure()` 保存名单时保留既有许可；新增 `enableReply()` 只写许可；设置页 `/chat/start` 走它并经同一注入入口启动，`/share/configure` 直接配置自主分享不再借好友互动开关。`interaction-status.mjs` 不再因好友互动关闭把回复判成离线；`autonomous-share.mjs` 只认自身开关、策略文件与三项硬上限。
+- **修复**：`service/event-log.mjs` 归档合并由展开 `unshift/push` 改为循环，避免大归档（十余万行）栈溢出；`dsh-plugin.mjs` 的 `douyin_chat_start` 工具路径在调用前注入宿主 replyProvider，避免 DSH 无 apiKey 时白白消耗一次性令牌。
+- **测试 905 → 926（新增 3 个文件、改写 1 个文件，净增 21 条）**：`chat-start-approval.test.mjs`（重写 7 条：好友互动默认关闭、开启后自动 chat.start 不消耗令牌、reply 关闭不启动、关闭好友互动不停回复、运行中不重复启动、模型高危入口仍需令牌且无硬传、工具清单无改策略入口）、`reply-gate.test.mjs`（5 条：门控组合、名单为空/损坏、完全不依赖好友互动策略）、`reply-daemon.test.mjs`（9 条：默认关闭好友互动仍自动恢复、策略关闭不影响、reply 关/许可关/名单空不启动、掉线自动恢复不耗令牌、维护锁等待与释放后恢复、页面未打开排队准备、未确认发送停在等待）、`chat-policy-consent.test.mjs`（5 条：正常停止保留许可、显式停止撤销、显式开启、总开关关闭/名单空拒绝、configure 保留许可）、`interaction-status.test.mjs` 追加 P11（好友互动关闭不再判回复离线）。全量 926 绿。
+
 ## 1.4.61（2026-12-15 定时启动补令牌 + 兴趣证据口径复验）
 
 - **定时/自动 `chat.start` 补 `chat-start` 一次性人工令牌。** `friend-interactions.mjs` 的 `apply()` 在调用 `startChat` 前执行 `consumeApproval({ stateDir, kind: 'chat-start' })`：只打开 `automation-switches.reply` 与 `friend-interactions-policy.enabled` 不再等于无令牌自动拉起私信回复服务；缺令牌、过期或已用过时停在 `waiting`（`lastErrorCode: CHAT_START_APPROVAL_REQUIRED`，提示在终端运行 `node approve-action.mjs chat-start`），不调用 `startChat`、不建基线。reply 总开关关闭、好友互动总开关关闭或服务已在运行时检查在前，不会顺手消耗令牌；令牌一次一用，服务掉线后需重新签发。与 `douyin_chat_start` 工具共用同一类令牌。

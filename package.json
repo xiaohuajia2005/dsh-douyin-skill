@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-browser-local",
-  "version": "1.4.61",
+  "version": "1.4.62",
   "type": "module",
   "description": "DSH 原生抖音工具与独立 DeepSeek 本地助手",
   "license": "MIT",
@@ -138,7 +138,8 @@
     "interaction-status.mjs",
     "assets/brand.ico",
     "assets/brand.png",
-    "assets/PROVENANCE.json"
+    "assets/PROVENANCE.json",
+    "reply-daemon.mjs"
   ],
   "exports": {
     ".": "./dsh-plugin.mjs",

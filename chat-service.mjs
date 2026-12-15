@@ -1,4 +1,5 @@
-import { readFriendInteractionsEnabled, acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
+import { acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
+import { readReplyGate } from './service/reply-gate.mjs';
 import { isAutomationOn } from './automation-switches.mjs';
 import { readMemorySharingPolicy } from './memory-sharing.mjs';
 import { authorizeScopedWrite } from './service/approval-tokens.mjs';
@@ -89,7 +90,7 @@ function recentEvents(file) {
   return recentEventLog(file, 30).map((event) => ({ ...event, localAt: event.localAt ?? localStamp(event.at), day: event.day ?? localDay(event.at) }));
 }
 
-function maintenanceActive(stateDir){try{const value=load(path.join(stateDir,'friend-interactions-policy.json'),{version:1,enabled:true});return value?.version===1&&value.enabled===true&&fs.existsSync(path.join(stateDir,'friend-interactions-settings.guard'));}catch{return false;}}
+function maintenanceActive(stateDir){return fs.existsSync(path.join(stateDir,'friend-interactions-settings.guard'));}
 function revokeError(stateDir,phase){const maintenance=maintenanceActive(stateDir);return Object.assign(new Error(maintenance?'正在维护好友名单，发送已暂缓。':'好友互动开关或回复许可已撤回，未继续发送。'),{code:maintenance?'CHAT_MAINTENANCE_REVOKED':'CHAT_INTERACTIONS_REVOKED',safeBeforeDispatch:phase==='prepare'});}
 function allowMaintenanceRecovery(pending){if(pending?.recoveryEvidence?.beforeDispatch===true){pending.restartAllowed=true;pending.recoveryExpiresAt??=Date.now()+5*60_000;}}
 
@@ -226,7 +227,7 @@ export class ChatService {
     this.assertOwned();
     const policy = validatePolicy(load(this.policyFile, this.policy));
     const authorized = policy.allowlist.find(item => item.id === contact.id);
-    if (!readFriendInteractionsEnabled(this.stateDir) || !policy.enabled || !matchesAuthorizedContact(contact, authorized) || !matchesAuthorizedContact(authorized, contact)) {
+    if (!policy.enabled || !matchesAuthorizedContact(contact, authorized) || !matchesAuthorizedContact(authorized, contact)) {
       this.clearReplyQualifications(); return;
     }
     const now = Date.now(), seen = new Set(this.watermarks.contacts[contact.id]?.seen || []);
@@ -358,7 +359,7 @@ export class ChatService {
         // 同一批投递机制也承担"标记遗留待处理消息"。
         this.applyUnansweredRequests();
         const request = load(this.stopFile, null);
-        if (request?.targetRunId === this.runId && (this.running || this.starting)) this.stop({preservePending:request.preservePending===true,reason:request.reason});
+        if (request?.targetRunId === this.runId && (this.running || this.starting)) this.stop({preservePending:request.preservePending===true,reason:request.reason,revoke:request.revoke===true});
         if (this.runId) this.control(() => { this.assertOwned(); save(this.lockFile, { pid: process.pid, runId: this.runId, heartbeatAt: new Date().toISOString(), status: this.running ? 'running' : this.starting ? 'starting' : 'stopping' }); });
         if (!this.running && !this.busy && !this.starting) this.release();
       } catch (error) { if (error.code !== 'CHAT_CONTROL_BUSY') this.log('worker.control_error', { message: error.message }); }
@@ -366,7 +367,7 @@ export class ChatService {
   }
   release() {
     if (!this.runId || this.busy || this.starting || this.groupVideos?.running) return;
-    try { this.control(() => { this.assertOwned(); const policy = validatePolicy(load(this.policyFile, this.policy)); policy.enabled = false; save(this.policyFile, policy); fs.unlinkSync(this.lockFile); }); }
+    try { this.control(() => { this.assertOwned(); fs.unlinkSync(this.lockFile); }); }
     catch (error) { if (error.code === 'CHAT_CONTROL_BUSY') return; if (this.ownershipLost) return; throw error; }
     clearInterval(this.heartbeat); this.heartbeat = null; this.runId = null;
   }
@@ -482,7 +483,7 @@ export class ChatService {
     if (!this.groupVideos || !this.running || this.busy || this.starting || this.groupVideos.running || this.groupVideoDrain || this.abort?.signal.aborted) return;
     const authorize = () => {
       this.abort?.signal.throwIfAborted(); this.assertOwned();
-      if (!this.running || !readFriendInteractionsEnabled(this.stateDir) || !validatePolicy(load(this.policyFile, this.policy)).enabled) throw Object.assign(new Error('群视频许可已撤回。'), { code: 'GROUP_VIDEO_REVOKED' });
+      if (!this.running || !validatePolicy(load(this.policyFile, this.policy)).enabled) throw Object.assign(new Error('群视频许可已撤回。'), { code: 'GROUP_VIDEO_REVOKED' });
     };
     const resolve = async (item, signal) => {
       authorize(); const policy=validatePolicy(load(this.policyFile,this.policy)),contact=policy.allowlist.find(contact=>contact.id===item.recipientId&&contact.isGroup===true);
@@ -503,7 +504,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=33').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=34').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {
@@ -789,10 +790,28 @@ export class ChatService {
       const verifiedManual = manual && canAuthorizeConversation(contact);
       return { id, name: contact.name || contact.displayName || '联系人', followed: following ? true : null, isGroup: contact.isGroup, verifiedAt: new Date().toISOString(), authorizationKind: following ? 'following' : verifiedManual ? (contact.isGroup ? 'existing-group' : 'existing-conversation') : 'manual', ...(contact.identityVerified === true && contact.identityBinding ? { identityVerified: true, identityBinding: contact.identityBinding } : {}), ...(hasStableConversationIdentity(contact) ? { identityVersion: 2, identityKind: contact.identityKind, identityHash: contact.identityHash } : {}), ...(manual ? { relationshipStatus: 'unavailable' } : {}), relationshipEvidence: following ? contact.relationshipEvidence || '浏览器关系回读' : verifiedManual ? (contact.isGroup ? '本人核对群聊稳定身份并明确授权。' : '本人核对稳定会话身份后明确授权；网页未提供关注关系。') : '本人勾选现有会话并确认按' + (contact.isGroup ? '群聊' : '个人') + '处理；未取得稳定身份时发送前仍核对显示名和类型。' };
     });
-    const policy = validatePolicy({ version: 1, enabled: false, allowlist, dailyReplyLimit: null, groupMentionNames });
+    const prior = load(this.policyFile, this.policy);
+    const keepEnabled = Boolean(prior && prior.version === 1 && prior.enabled === true);
+    const policy = validatePolicy({ version: 1, enabled: keepEnabled, allowlist, dailyReplyLimit: null, groupMentionNames });
     this.acquire();
     try { this.control(() => { this.assertOwned(); this.policy = policy; save(this.policyFile, this.policy); }); this.log('policy.updated', { recipientIds, dailyReplyLimit: null }); }
     finally { this.release(); }
+    return this.state();
+  }
+
+  // 2026-12-15 第四轮：chat-policy.enabled 是用户许可，不是「正在运行」的标志。
+  // 开启回复 = automation-switches.reply + chat-policy.enabled；显式开启只改许可，不在这里启动，
+  // 由设置页/模型工具或回复守护按同一门控自动拉起。停止也不再顺带清掉用户许可。
+  enableReply() {
+    if (this.running || this.starting || this.worker()?.alive) return this.state();
+    if (!isAutomationOn(this.stateDir, 'reply')) throw new Error('私信自动回复总开关已关闭，未启用私信回复。');
+    const check = validatePolicy(load(this.policyFile, this.policy));
+    if (!check.allowlist.length) throw new Error('请先保存核对后的白名单。');
+    this.control(() => {
+      const next = validatePolicy(load(this.policyFile, this.policy));
+      if (!next.allowlist.length) throw new Error('请先保存核对后的白名单。');
+      next.enabled = true; this.policy = next; save(this.policyFile, next);
+    });
     return this.state();
   }
 
@@ -881,9 +900,9 @@ export class ChatService {
   }
   async resumeAfterMaintenance() {
     this.clearReplyQualifications();
-    if (!readFriendInteractionsEnabled(this.stateDir)) return this.state();
+    if (!isAutomationOn(this.stateDir, 'reply') || maintenanceActive(this.stateDir)) return this.state();
     const policy = validatePolicy(load(this.policyFile, this.policy));
-    if (!policy.allowlist.length) return this.state();
+    if (!policy.allowlist.length || !policy.enabled) return this.state();
     this.acquire();
     try {
       this.abort = new AbortController();
@@ -970,7 +989,6 @@ export class ChatService {
   }
   async begin(schedule, externalSignal) {
     this.clearReplyQualifications();
-    if(!readFriendInteractionsEnabled(this.stateDir))throw new Error('好友互动总开关已关闭，未启动私信回复。');
     if (!isAutomationOn(this.stateDir, 'reply')) throw new Error('私信自动回复总开关已关闭，未启动私信回复。');
     if (!this.config?.apiKey && typeof this.agent.replyProvider !== 'function') throw new Error('没有找到 DeepSeek API Key。');
     this.acquire();
@@ -1055,7 +1073,7 @@ export class ChatService {
       if (schedule) this.startPolling();
       return this.state();
     } catch (error) {
-      this.running = false; this.stopPolling(); this.policy.enabled = false;
+      this.running = false; this.stopPolling();
       const deferred = isRecoverableStart(markBrowserGone(error));
       // 启动没走完就把重扫请求还回去：水位没被覆盖，差额还在，下次再扫。
       // 不还的话，日常路径（开 DSH 时专用浏览器还没打开）会把它吞掉，重扫永远为 0 次。
@@ -1065,19 +1083,18 @@ export class ChatService {
     }
     finally { externalSignal?.removeEventListener('abort', externalAbort); }
   }
-  stop({preservePending=false,reason='user-stop',keepBrowser=false}={}) {
+  stop({preservePending=false,reason='user-stop',keepBrowser=false,revoke=false}={}) {
     this.clearReplyQualifications();
-    if(preservePending){try{const master=load(path.join(this.stateDir,'friend-interactions-policy.json'),{version:1,enabled:true});if(master?.version!==1||master.enabled!==true)preservePending=false;}catch{preservePending=false;}}
     if (this.ownershipLost) return this.state();
     const worker = this.worker();
     if (this.runId && worker?.owned !== true) { this.loseOwnership(); return this.state(); }
     if (worker?.alive && !worker.owned) {
       if (!worker.runId) throw new Error('另一个入口正在取得锁，请稍后停止。');
-      save(this.stopFile, { targetRunId: worker.runId, requestId: randomUUID(), requestedAt: new Date().toISOString(),preservePending:preservePending===true,reason });
+      save(this.stopFile, { targetRunId: worker.runId, requestId: randomUUID(), requestedAt: new Date().toISOString(),preservePending:preservePending===true,reason,revoke:revoke===true });
       return { ...this.state(), stopping: true, message: '已向当前回复进程发送停止请求。' };
     }
     if(!this.runId&&!preservePending)this.acquire();
-    this.stopContext={preservePending:preservePending===true,reason};if(this.runId){for(const mark of Object.values(this.watermarks.contacts)){delete mark.retry;if(!preservePending){if(mark.pending)mark.pending.restartAllowed=false;if(mark.recoveryQueue)mark.recoveryQueue.restartAllowed=false;}else if(mark.pending?.recoveryEvidence?.beforeDispatch===true&&['model','observing','superseded','outbound-wait','stopped-before-send'].includes(mark.pending.phase))allowMaintenanceRecovery(mark.pending);}this.persist();}this.running = false; this.stopPolling(); this.groupVideos?.interrupt();this.abort?.abort(keepBrowser?shutdownAbortError('DSH 正在退出，中止在途操作，专用浏览器保留。'):new Error('用户停止私信自动回复。')); this.policy.enabled = false; this.log('service.stopped',{preservePending:preservePending===true,reason}); this.release(); return this.state();
+    this.stopContext={preservePending:preservePending===true,reason};if(this.runId){for(const mark of Object.values(this.watermarks.contacts)){delete mark.retry;if(!preservePending){if(mark.pending)mark.pending.restartAllowed=false;if(mark.recoveryQueue)mark.recoveryQueue.restartAllowed=false;}else if(mark.pending?.recoveryEvidence?.beforeDispatch===true&&['model','observing','superseded','outbound-wait','stopped-before-send'].includes(mark.pending.phase))allowMaintenanceRecovery(mark.pending);}this.persist();}this.running = false; this.stopPolling(); this.groupVideos?.interrupt();this.abort?.abort(keepBrowser?shutdownAbortError('DSH 正在退出，中止在途操作，专用浏览器保留。'):new Error('用户停止私信自动回复。')); if(revoke){const latest=validatePolicy(load(this.policyFile,this.policy));latest.enabled=false;this.policy=latest;save(this.policyFile,this.policy);} this.log('service.stopped',{preservePending:preservePending===true,reason,revoke:revoke===true}); this.release(); return this.state();
   }
   // 手动解除暂停不再要求先停止自动回复（2026-11-27）。
   // 原来走 withChatPaused：先停整个好友互动、等 worker 退场，再改水位。用户那边停不掉，
@@ -1321,7 +1338,7 @@ export class ChatService {
         signal.throwIfAborted(); this.assertOwned();
         const currentPolicy = validatePolicy(load(this.policyFile, this.policy));
         const authorized = currentPolicy.allowlist.find(item => item.id === contact.id);
-        if(!readFriendInteractionsEnabled(this.stateDir))throw revokeError(this.stateDir);
+        if(maintenanceActive(this.stateDir)||!isAutomationOn(this.stateDir,'reply'))throw revokeError(this.stateDir);
         if (!currentPolicy.enabled || !matchesAuthorizedContact(contact, authorized)) throw new Error('回复许可或会话绑定已变化，未发送。');
         if(backlog){const disk=load(this.watermarkFile,this.watermarks).contacts?.[contact.id];if(disk?.autoBacklog?.key!==mark.autoBacklog?.key||mark.autoBacklog.archiveIds.some(id=>!disk.unanswered?.some(item=>item.archiveId===id&&isOpenBacklogRecord(item)&&!['reserved','uncertain'].includes(item.autoAttempt?.state))))return {confirmed:false,deliveryUncertain:false,superseded:true};}
         const current = await this.browser.readConversation(contact.id, { allowed: true, signal, weak: ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind), backgroundOnly: true });
@@ -1331,7 +1348,7 @@ export class ChatService {
           if (!backlog) this.queueSuperseded(contact, mark, mark.pending?.incoming || [], messages); this.persist();
           return { confirmed: false, deliveryUncertain: false, superseded: true };
         }
-        const checkAuthorization=phase=>{signal.throwIfAborted();this.assertOwned();const policy=validatePolicy(load(this.policyFile,this.policy));if(!readFriendInteractionsEnabled(this.stateDir))throw revokeError(this.stateDir,phase);if(!policy.enabled||!matchesAuthorizedContact(contact,policy.allowlist.find(item=>item.id===contact.id)))throw new Error('回复许可或会话绑定已撤回，未继续发送。');if(imageActive&&phase==='before-click'&&this.outputAssets?.read(reply.stickerId)?.sha256!==imageAsset?.sha256)throw new Error('表情公开许可或内容已变化。');return true;};
+        const checkAuthorization=phase=>{signal.throwIfAborted();this.assertOwned();const policy=validatePolicy(load(this.policyFile,this.policy));if(maintenanceActive(this.stateDir)||!isAutomationOn(this.stateDir,'reply'))throw revokeError(this.stateDir,phase);if(!policy.enabled||!matchesAuthorizedContact(contact,policy.allowlist.find(item=>item.id===contact.id)))throw new Error('回复许可或会话绑定已撤回，未继续发送。');if(imageActive&&phase==='before-click'&&this.outputAssets?.read(reply.stickerId)?.sha256!==imageAsset?.sha256)throw new Error('表情公开许可或内容已变化。');return true;};
         const authorize=({recipientId,phase}={})=>{if(recipientId!==contact.id||!['prepare','monitor','before-click'].includes(phase))throw new Error('回复发送核对的会话或阶段无效。');return checkAuthorization(phase);};
         authorize.beginDispatch=()=>{const release=acquireFriendInteractionDispatch(this.stateDir);try{checkAuthorization();if(backlog)this.reserveBacklogDispatch(mark);}catch(error){release();throw error;}return release;};
         // 2026-11-22：发送前若输入框还有上次失败留下的草稿，允许清理；被清内容会记进事件，便于核对。
@@ -1697,7 +1714,6 @@ export class ChatService {
     // 2026-12-15 审计：主动问候按场景关闭（replyPending=接对方未回的一句 / greet=普通问候 / staleGreet=沉默太久重新开口）。缺省都开，保持旧行为。
     const rawScenes = cfg.scenes && typeof cfg.scenes === 'object' && !Array.isArray(cfg.scenes) ? cfg.scenes : {};
     const sceneOn = { replyPending: rawScenes.replyPending !== false, greet: rawScenes.greet !== false, staleGreet: rawScenes.staleGreet !== false };
-    if (!readFriendInteractionsEnabled(this.stateDir)) return;
     const policy = validatePolicy(load(this.policyFile, this.policy));
     if (!policy.enabled) return;
     const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', hour12: false }).format(new Date()));
@@ -1857,11 +1873,11 @@ export class ChatService {
       : (due.hour >= Number(cfg.quietStartHour) && due.hour < Number(cfg.quietEndHour));
     const policy = validatePolicy(load(this.policyFile, this.policy));
     const at = new Date(now).toISOString();
-    if (cfg.version !== 1 || cfg.enabled !== true || !policy.enabled || !readFriendInteractionsEnabled(this.stateDir)) {
-      const skipped = { version: 1, day: due.day, at, hour: due.hour, quiet: quietAt, disabled: true, total: 0, greeted: [], replied: [], missed: [], retryable: [], summary: '问候总开关、回复许可或好友互动已关闭，今天不审计覆盖。' };
+    if (cfg.version !== 1 || cfg.enabled !== true || !policy.enabled) {
+      const skipped = { version: 1, day: due.day, at, hour: due.hour, quiet: quietAt, disabled: true, total: 0, greeted: [], replied: [], missed: [], retryable: [], summary: '问候总开关或回复许可已关闭，今天不审计覆盖。' };
       save(this.greetAuditFile, skipped);
       this.greetAuditRecord = skipped;
-      this.log('proactive.audit_disabled', { day: due.day, message: '问候总开关、回复许可或好友互动已关闭，今天不审计覆盖。' });
+      this.log('proactive.audit_disabled', { day: due.day, message: '问候总开关或回复许可已关闭，今天不审计覆盖。' });
       return null;
     }
     // 补答窗口与问候让路时长必须同源，否则又会留出"谁都不管"的缝。
@@ -2008,8 +2024,9 @@ export class ChatService {
   }
   async poll() {
     if (!this.running) return;
-    const replySwitchOn = isAutomationOn(this.stateDir, 'reply');
-    if(!readFriendInteractionsEnabled(this.stateDir) || !replySwitchOn){const maintenance=maintenanceActive(this.stateDir);this.stop({preservePending:maintenance,reason:replySwitchOn?'settings-update':'master-off'});return;}
+    if(maintenanceActive(this.stateDir)){this.stop({preservePending:true,reason:'settings-update'});return;}
+    const gate=readReplyGate(this.stateDir);
+    if(!gate.replySwitch||!gate.policyEnabled){this.stop({preservePending:false,reason:gate.replySwitch?'policy-off':'master-off'});return;}
     if (this.busy) { this.pollRequested = true; return; }
     this.assertOwned();
     this.pollRequested = false; this.busy = true; const signal = this.abort.signal;

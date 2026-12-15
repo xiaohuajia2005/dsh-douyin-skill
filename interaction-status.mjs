@@ -61,7 +61,8 @@ export function interactionPresence({chat={},share={},watch={},modelReady=false,
     label:[identityPaused?'有会话身份或许可未就绪':'',deliveryUncertain?'有发送结果暂未确认':'',replyError?'回复服务异常':'',shareNeedsReview?'有分享收据待核对':''].filter(Boolean).join('、'),
     reason:[identityPaused?'部分会话身份或许可未通过，保持暂停。':'',deliveryUncertain?'回复送达尚未确认，保留原记录，不自动重发。':'',replyError?'回复服务异常，详细原因保留在好友互动。':'',shareNeedsReview?'分享送达未确认，请在独立分享收据中处理；不会自动重发。':''].filter(Boolean).join(' ') };
   const reply = (() => {
-    if (friend?.policy?.enabled===false || friend?.enabled===false) return result('offline',false,'回复已关闭','好友互动已关闭。');
+    // 2026-12-15 第四轮：回复轮询只认 reply 总开关 + chat-policy.enabled；好友互动关闭不再等于回复关闭。
+    if (chat.policy?.enabled===false && !chat.running && !chat.starting && !friend?.replyRunning) return result('offline',false,'回复已关闭','私信回复许可未开启（chat-policy.enabled）或回复总开关已关闭，未自动启动回复服务。');
     if (!modelReady) return result('attention',false,'需要配置模型','请先配置回复使用的模型。');
     if (!selected.length) return result('preparing',false,'准备中','请先选择允许互动的好友或群聊。');
     if (friend?.status==='waiting-settings') return result('preparing',false,'准备中','正在更新许可名单，完成后自动恢复回复。');
@@ -107,5 +108,5 @@ export function interactionStatus({chat={},share={},comments={},watch={},modelRe
   rows.push({id:'chat',label:'好友新私信自动回复',running:active(chat),pausedContacts:paused,message:!modelReady?'尚未配置模型。':!chat.policy?.allowlist?.length?'尚未保存许可好友。':active(chat)?`服务已启动，自动处理许可会话的新消息和可恢复待答。${identityPaused?'身份或许可未通过的会话保持暂停。':''}`:'许可好友已保存，但回复服务未启动。',lastCheckedAt:contacts.map(item=>item.lastCheckedAt).filter(Boolean).sort().at(-1)||null});
   rows.push({id:'share',label:'自主分享视频',running:sharingActive(share)||viewing&&share.enabled&&!share.paused,message:!share.enabled?'自主分享开关未开启。':sharingActive(share)?'正在分享当前作品，结果以发送回执为准。':share.paused?'有未确认发送，已暂停。':!viewing?'分享许可已开启，等待自主观看运行。':'自主观看运行中，大肥鱼按当前作品和许可好友自行决定分享。'});
   rows.push({id:'comments',label:'自主公开视频评论',running:viewing&&comments.enabled&&!comments.paused,message:!comments.enabled?'自主评论开关未开启。':comments.paused?'评论结果待核对，已暂停。':!viewing?'评论许可已开启，等待自主观看运行。':'自主观看运行中，按观察与剩余次数决定是否评论。'});
-  return{protocol:'interaction-status-v1',checkedAt:new Date().toISOString(),presence:interactionPresence({chat,share,watch,modelReady,friend}),rows,...(friend?{policy:friend.policy,friend}:{}),note:'好友互动共用一个总开关，保留所选名单，不限制人数或回复、分享次数。送达以发送回执为准。'};
+  return{protocol:'interaction-status-v1',checkedAt:new Date().toISOString(),presence:interactionPresence({chat,share,watch,modelReady,friend}),rows,...(friend?{policy:friend.policy,friend}:{}),note:'回复轮询由回复总开关与 chat-policy.enabled 控制；好友互动只控制主动发起/定时 chat.start，默认关闭。分享、评论、主动问候各有独立开关与每日上限、冷却、安静时段。送达以发送回执为准。'};
 }

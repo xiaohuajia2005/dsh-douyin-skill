@@ -6,12 +6,13 @@ import { createNativeWatchDecision } from './native-watch-decision.mjs';
 import { prepareVideoFrames } from './video-storyboard.mjs';
 import { createNativeSparkGreeting } from './native-spark-greeting.mjs?v=10';
 import { bindNativePersonaContext } from './native-persona-context.mjs';
-import { createNativeSettingsRoute } from './native-settings.mjs?v=21';
+import { createNativeSettingsRoute } from './native-settings.mjs?v=22';
 import { NativeModelSettings } from './native-model-settings.mjs?v=10';
 import { bindNativeSettingsRoutes } from './native-settings-transport.mjs?v=18';
 import { randomUUID } from 'node:crypto';
 import { ScheduledWatch } from './scheduled-watch.mjs';
 import { FriendInteractions } from './friend-interactions.mjs';
+import { ReplyDaemon } from './reply-daemon.mjs';
 import { UsageLedger } from './usage-ledger.mjs?v=2';
 import { DiagnosticsService } from './diagnostics.mjs?v=19';
 import { WatchOptions } from './watch-options.mjs';
@@ -132,7 +133,21 @@ export function createNativeToolDefinitions({ ctx, getController, getWatch, getS
         if(definition.name==='douyin_watch_start') result=await watch.start({startSession:false,maxRequests:args.maxRequests??30},{explicit:true});
         else if(definition.name==='douyin_watch_stop') result=await watch.stop({explicit:true});
         else result=watch.state();
-      } else result = await controller.execute(definition.name, args, { signal: exec.signal });
+      } else {
+        // douyin_chat_start 也走这里；DSH 下没有 apiKey，必须在这条路径注入 replyProvider，
+        // 否则会报「没有找到 DeepSeek API Key。」并白白消耗一次性启动令牌。
+        if (definition.name === 'douyin_chat_start') {
+          try {
+            const chat = await controller.getChatService();
+            if (chat && typeof chat.setReplyProvider === 'function' && !chat.running && !chat.starting && !chat.busy) {
+              chat.setReplyProvider(createNativeWatchDecision({ llm: optionalService(ctx, 'llm'), attachments: optionalService(ctx, 'attachments'), agent: exec.agent, maxTokens: 512 }));
+              const routeModel = exec.agent?.session?.requestHeader?.()?.config?.model;
+              if (routeModel) chat.agent.config.model = routeModel;
+            }
+          } catch { /* 注入失败时仍交给控制器报告可读错误 */ }
+        }
+        result = await controller.execute(definition.name, args, { signal: exec.signal });
+      }
       if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('浏览器控制器未返回 JSON 对象。');
       if (result.ok === false && !definition.name.startsWith('douyin_diagnostics')) throw new Error(typeof result.error === 'string' ? result.error : result.error?.message ?? '抖音工具执行失败。');
       const { frames = [], ...state } = result;
@@ -211,7 +226,7 @@ export async function apply(ctx, config = {}) {
   const getController = () => {
     if (disposed) throw new Error('抖音插件已卸载。');
     // 调度器复用延迟创建的控制器；只有实际观看或已许可回复需要浏览器。
-    controllerPromise ??= import('./core.mjs?v=33')
+    controllerPromise ??= import('./core.mjs?v=34')
       .then(({ BrowserController }) => (controllerRef = new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona })))
       .catch((error) => { controllerPromise = undefined; controllerRef = null; throw error; });
     return controllerPromise;
@@ -247,7 +262,11 @@ export async function apply(ctx, config = {}) {
     return spark;
   };
   const watchSchedule = new ScheduledWatch({ source:'dsh', getVideoLimits: async () => (await getController()).limits(), getWatchState: async () => (await getWatch(settingsExec(),false)).state(), stopWatch:async()=> (await getWatch(settingsExec(),false)).stop({explicit:true}), startRound: async ({signal}) => { const watch=await getWatch(settingsExec(true),true); signal.throwIfAborted(); return watch.start({startSession:true},{explicit:true}); } });
-  const friendInteractions=new FriendInteractions({getChat:async()=>(await getController()).getChatService(),getShare:async()=>(await getWatch(settingsExec(),false)).getShareService(),getSpark:async()=>(await getController()).getSparkService(),modelReady:()=>modelSettings.state().configured,startChat:async(chat,{signal})=>{chat.agent.config.model=modelSettings.state().model;chat.setReplyProvider(request=>{chat.agent.config.model=modelSettings.state().model;return createNativeWatchDecision({llm:optionalService(ctx,'llm'),attachments:optionalService(ctx,'attachments'),agent:settingsExec(true).agent,maxTokens:512})(request);});return chat.start({schedule:true,signal});}});
+  const startReplyChat=async(chat,{signal}={})=>{chat.agent.config.model=modelSettings.state().model;chat.setReplyProvider(request=>{chat.agent.config.model=modelSettings.state().model;return createNativeWatchDecision({llm:optionalService(ctx,'llm'),attachments:optionalService(ctx,'attachments'),agent:settingsExec(true).agent,maxTokens:512})(request);});return chat.start({schedule:true,signal});};
+  const friendInteractions=new FriendInteractions({getChat:async()=>(await getController()).getChatService(),getShare:async()=>(await getWatch(settingsExec(),false)).getShareService(),getSpark:async()=>(await getController()).getSparkService(),modelReady:()=>modelSettings.state().configured,startChat:startReplyChat});
+  // 2026-12-15 第四轮：回复轮询由独立守护按 reply 总开关 + chat-policy.enabled 自动恢复，
+  // 不要求好友互动总开关，也不消耗任何人工令牌；模型调用 douyin_chat_start 仍单独要令牌。
+  const replyDaemon=new ReplyDaemon({getChat:async()=>(await getController()).getChatService(),modelReady:()=>modelSettings.state().configured,startChat:startReplyChat,prepareChat:options=>friendInteractions.prepareChat(options)});
   let diagnostics;
   const getDiagnostics = async () => {
     if (diagnostics) return diagnostics;
@@ -286,6 +305,7 @@ export async function apply(ctx, config = {}) {
     // 收尾绝不抛错：宿主那边 dispose 一旦 reject，退出码会变成 1，
     // Electron 外壳就把它当「后端异常退出」弹窗，看起来和卡死一样。宁可只打一行日志。
     try {
+      await shutdown.step('plugin.reply-daemon', () => replyDaemon.close(), 400);
       await shutdown.step('plugin.friends', () => friendInteractions.close(), 600);
       await shutdown.step('plugin.watch-schedule', () => watchSchedule.close(), 500);
       // abort 的监听方是同步跑的，谁在里面抛一下就会把这个 await 链带崩，单独兜住。
@@ -357,12 +377,7 @@ export async function apply(ctx, config = {}) {
             return result;
           },
           startSpark: async () => (await getSpark(settingsExec(true), true)).start({ schedule: true, explicit: true }),
-          startChat: async () => {
-            const chat = await (await getController()).getChatService();
-            chat.agent.config.model = modelSettings.state().model;
-            chat.setReplyProvider(createNativeWatchDecision({ llm: optionalService(ctx, 'llm'), attachments: optionalService(ctx, 'attachments'), agent: settingsExec(true).agent, maxTokens: 512 }));
-            return chat.start();
-          },
+          startChat: async () => startReplyChat(await (await getController()).getChatService()),
         }));
       await settingsFiber.ready();
     } else {
@@ -371,6 +386,7 @@ export async function apply(ctx, config = {}) {
     }
     watchSchedule.start();
     void friendInteractions.start();
+    void replyDaemon.start();
     ctx.effect?.(() => teardown);
   } catch (error) { try { await teardown(); } catch { /* 收尾失败不盖住真正的原因。 */ } throw error; }
 }

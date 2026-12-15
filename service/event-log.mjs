@@ -245,7 +245,11 @@ export function recentEventLog(file, limit = 30) {
   const archives = listEventArchives(file).reverse();
   for (const item of archives) {
     const older = parseLines(readArchiveLinesSync(item));
-    events.unshift(...older);
+    // 归档可能有十几万行；不能把整个数组展开成 unshift 的实参（会栈溢出）。
+    const merged = older.concat(events);
+    const start = Math.max(0, merged.length - limit);
+    events.length = 0;
+    for (let index = start; index < merged.length; index += 1) events.push(merged[index]);
     if (events.length >= limit) break;
   }
   return events.slice(-limit);
@@ -263,8 +267,10 @@ export function readEventLinesForDay(file, day, { maxActiveBytes = 16 * 1024 * 1
     }
   } catch { /* 目录不存在时只有活动文件 */ }
   const lines = [];
-  for (const item of archives.sort((left, right) => left.seq - right.seq)) lines.push(...readArchiveLinesSync(item));
-  lines.push(...readTailLinesSync(file, maxActiveBytes));
+  for (const item of archives.sort((left, right) => left.seq - right.seq)) {
+    for (const line of readArchiveLinesSync(item)) lines.push(line);
+  }
+  for (const line of readTailLinesSync(file, maxActiveBytes)) lines.push(line);
   return lines;
 }
 

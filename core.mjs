@@ -547,7 +547,7 @@ export class BrowserController {
     return this.personaMemory;
   }
   getChatService() {
-    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=25'),import('./chat-service.mjs?v=42'),import('./usage-ledger.mjs?v=2')])
+    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=25'),import('./chat-service.mjs?v=43'),import('./usage-ledger.mjs?v=2')])
       .then(([{ChatBrowser},{ChatService},{UsageLedger}])=>{const stateDir=this.limits().stateDir,source=this.source==='dsh'?'dsh':'api';const service=new ChatService({stateDir,browser:new ChatBrowser({source:source==='dsh'?'dsh-chat':'api-chat'}),onPrepared:options=>this.releaseIdlePreparePage(options),observeSharedWork:input=>this.observeSharedWork(input),videoLimits:this.limits()});service.agent.personaMemory=this.getPersonaMemory();service.agent.getMemoryStore=()=>this.store();service.agent.usageLedger=new UsageLedger({stateDir});service.agent.source=source;return service;})
       .catch(error=>{this.chatPromise=null;throw error;});
     return this.chatPromise;
@@ -777,7 +777,8 @@ export class BrowserController {
           if (!approval.ok) return { ok: false, humanActionRequired: true, code: 'HUMAN_APPROVAL_REQUIRED', reason: '启动私信自动回复需要本机确认：在终端运行 node approve-action.mjs chat-start，然后在 10 分钟内重试。' };
           return chat.start({signal});
         }
-        if(name==='douyin_chat_stop') return chat.stop();
+        // 模型主动停止属于降风险动作，不需要令牌；但要真正停住（清掉许可），否则回复守护会在几秒内按配置恢复。
+        if(name==='douyin_chat_stop') return chat.stop({revoke:true,reason:'model-stop'});
         if(name==='douyin_chat_read') return chat.readConversation(args.recipientId,{signal});
         if(name==='douyin_chat_observe') return chat.observeMessage(args.recipientId,args.messageId,{signal});
         if(name==='douyin_chat_emoji_sync') { const result = await chat.syncCollectedEmojis({signal}); return { ok: true, ...result }; }

@@ -1,4 +1,4 @@
-import { readFriendInteractionsEnabled, acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
+import { acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
 import { isAutomationOn } from './automation-switches.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -124,7 +124,7 @@ export class AutonomousShare {
     const receivedRecipients = typeof videoId === 'string' && /^\d{1,64}$/.test(videoId) ? inboundReceipts(this.stateDir, { videoId, now: this.now() }).filter(item => permitted.has(item.recipientId)).map(({ recipientId, at }) => ({ recipientId, at })) : [];
     const sharePolicy = this.policy();
     const dailyRemaining = Math.max(0, sharePolicy.dailyLimit - (this.ledger().days[day(this.now())] || 0));
-    return { enabled: readFriendInteractionsEnabled(this.stateDir) && state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0 && dailyRemaining > 0 && !inQuietHours(shanghaiHour(this.now()), sharePolicy.quietStartHour, sharePolicy.quietEndHour), dailyRemaining, paused: state.paused, recipients: state.shareableRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
+    return { enabled: state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0 && dailyRemaining > 0 && !inQuietHours(shanghaiHour(this.now()), sharePolicy.quietStartHour, sharePolicy.quietEndHour), dailyRemaining, paused: state.paused, recipients: state.shareableRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
   }
   configure(input = {}, { explicit = false } = {}) {
     if (!explicit) throw fail('自主分享许可只能由用户在本机设置。', 403);
@@ -157,7 +157,6 @@ export class AutonomousShare {
   allowed(input, { signal, watchRunId, operationId, sessionId } = {}) {
     signal?.throwIfAborted();
     if (this.closed) throw fail('此入口已关闭，停止自主分享。');
-    if(!readFriendInteractionsEnabled(this.stateDir))throw fail('好友互动总开关已关闭，未继续自主分享。');
     const policy = this.policy(), ledger = this.ledger();
     if (!policy.enabled) throw fail('自主分享尚未启用。');
     if (!isAutomationOn(this.stateDir, 'share')) throw fail('自主分享总开关已关闭。');

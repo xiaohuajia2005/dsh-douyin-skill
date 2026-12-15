@@ -5,9 +5,8 @@ import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
 import { acquireStateLock } from './service/state-lock.mjs';
 import { isAutomationOn } from './automation-switches.mjs';
-import { consumeApproval } from './service/approval-tokens.mjs';
 
-const defaults = () => ({ version: 1, enabled: true });
+const defaults = () => ({ version: 1, enabled: false });
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const active = value => Boolean(value?.running || value?.starting || value?.busy || value?.worker?.alive);
 const workerKey = value => value?.worker ? `${value.worker.pid}:${value.worker.runId}` : active(value) ? 'local-active' : '';
@@ -60,7 +59,7 @@ export class FriendInteractions {
     return {
       protocol: 'friend-interactions-v1', policy, enabled: policy.enabled, replyRunning: running, replyStarting: Boolean(chat?.starting),
       shareEnabled: share?.enabled === true, selectedCount: chat?.policy?.allowlist?.length || 0,
-      status: this.closed ? 'closed' : error ? 'blocked' : !policy.enabled ? running || share?.enabled ? 'stopping' : 'disabled' : fs.existsSync(this.settingsGuard) ? 'waiting-settings' : this.status,
+      status: this.closed ? 'closed' : error ? 'blocked' : !policy.enabled ? 'disabled' : fs.existsSync(this.settingsGuard) ? 'waiting-settings' : this.status,
       lastError: error, waitReason: this.waitReason, lastErrorCode: this.lastErrorCode, nextRetryAt: this.nextRetryAt,
       canPrepare: !this.closed && policy.enabled === true && Boolean(chat?.policy?.allowlist?.length) && !running && !this.prepare,
       preparing: Boolean(this.prepare),
@@ -81,10 +80,6 @@ export class FriendInteractions {
       }
       if (!input.enabled) this.abortStart();
     } finally { release(); }
-    if (!input.enabled) {
-      const chat = await this.getChat();
-      if (!this.policy().enabled) await chat?.stop?.({ preservePending: false, reason: 'user-stop' });
-    }
     if (input.enabled) this.deferUntil = 0;
     return this.reconcile();
   }
@@ -121,17 +116,12 @@ export class FriendInteractions {
   }
   async disable() {
     if (this.closed) return;
-    let enabled = false; try { enabled = this.policy().enabled; } catch { /* 损坏总开关停止外发，但不覆盖记录。 */ }
+    // 2026-12-15 第四轮：好友互动只控制主动发起/定时 chat.start，默认关闭。
+    // 关闭它不再停止私信回复轮询，也不再关自主分享——两者各有自己的开关与许可。
+    let enabled = false; try { enabled = this.policy().enabled; } catch { /* 损坏总开关按关闭处理，但不覆盖记录。 */ }
     if (enabled) { if (!fs.existsSync(this.settingsGuard)) this.rerun = true; this.status = fs.existsSync(this.settingsGuard) ? 'waiting-settings' : 'waiting'; return; }
     this.abortStart();
-    const errors = [];
-    const chatState = this.chat.state(), key = workerKey(chatState);
-    if (active(chatState) && key !== this.chatStopKey) {
-      try { await this.chat.stop(); this.chatStopKey = key; } catch (error) { errors.push(error); }
-    }
-    try { if (!this.closed && !this.checkRevocation() && this.share.state().enabled) await this.share.configure({ enabled: false }, { explicit: true }); } catch (error) { errors.push(error); }
-    if (errors.length) throw errors[0];
-    this.status = active(this.chat.state()) || this.share.state().enabled ? 'stopping' : 'disabled';
+    this.status = 'disabled';
   }
   async apply() {
     if (this.prepare && this.prepare.phase !== 'prepared') { this.status = 'preparing'; return; }
@@ -152,36 +142,18 @@ export class FriendInteractions {
     if (!this.checkRevocation()) { await this.disable(); return; }
     // 2026-12-15 审计：四个独立总开关优先于好友互动总开关；关闭的类别不再被这里自动拉起或自动开启。
     const replySwitchOn = isAutomationOn(this.stateDir, 'reply');
-    const shareSwitchOn = isAutomationOn(this.stateDir, 'share');
     this.chatStopKey = '';
     const chatState = this.chat.state();
     if (!chatState.policy?.allowlist?.length) { this.status = 'waiting-contacts'; this.lastError = ''; return; }
     if (!active(chatState) && chatState.contacts?.some(item => ['inflight', 'delivery-uncertain'].includes(item.status))) throw fail('好友互动有未确认发送，请先核对原收据；不会重置或重发。');
-    const shareState = this.share.state();
-    if (shareSwitchOn && !shareState.enabled && !shareState.paused && !shareState.recoveryRequired) {
-      try { await this.share.configure({ enabled: true }, { explicit: true }); }
-      catch (error) {
-        const latestShareState = this.share.state();
-        if (!latestShareState.paused && !latestShareState.recoveryRequired) throw error;
-      }
-      if (!this.checkRevocation()) { await this.disable(); return; }
-    }
     if (active(chatState)) { this.status = chatState.starting ? 'starting' : 'running'; this.lastError = ''; this.deferUntil = 0; this.clearWait(); return; }
     if (!replySwitchOn) { this.status = 'waiting'; this.waitReason = '私信自动回复总开关已关闭（终端运行 node automation-switch.mjs on reply 可重新开启）；未自动启动回复服务。'; this.lastError = ''; return; }
     if (Date.now() < this.deferUntil) { this.status = 'waiting'; return; }
     if (chatState.contacts?.some(item => ['inflight', 'delivery-uncertain'].includes(item.status))) throw fail('好友互动有未确认发送，请先核对原收据；不会重置或重发。');
     if (!await this.modelReady()) { this.status = 'waiting-model'; this.lastError = ''; return; }
     if (!this.checkRevocation()) { await this.disable(); return; }
-    // 2026-12-15 第三轮：定时/自动 chat.start 与 douyin_chat_start 工具共用一次性人工确认令牌（chat-start）。
-    // 只打开 reply 与好友互动总开关不再等于无令牌自动启动聊天：缺令牌就停在 waiting，不发请求、不建基线。
-    const approval = consumeApproval({ stateDir: this.stateDir, kind: 'chat-start' });
-    if (!approval.ok) {
-      this.status = 'waiting';
-      this.waitReason = '启动私信自动回复服务需要本机一次性确认：在终端运行 node approve-action.mjs chat-start，10 分钟内自动启动。';
-      this.lastErrorCode = 'CHAT_START_APPROVAL_REQUIRED';
-      this.lastError = ''; this.nextRetryAt = null;
-      return;
-    }
+    // 2026-12-15 第四轮：令牌只拦模型可调用的高危动作，不拦日常自动运营。
+    // 本入口的定时/自动 chat.start 属于日常自动恢复，按本机开关与好友互动策略执行，不消耗令牌。
     const abort = new AbortController(); this.startAbort = abort; this.status = 'starting';
     try {
       await this.startChat(this.chat, { signal: abort.signal });
@@ -236,7 +208,7 @@ export class FriendInteractions {
     const releaseControl = acquireFriendInteractionDispatch(this.stateDir);
     const owner = { version: 1, pid: process.pid, token: randomUUID(), startedAt: Date.now() };
     try {
-      if (!this.checkRevocation()) throw Object.assign(fail('好友互动已关闭或正在维护，未取得回复准备租约。', 403), { code: 'CHAT_PREPARE_REVOKED' });
+      if (this.closed || fs.existsSync(this.settingsGuard)) throw Object.assign(fail('回复设置正在维护，未取得回复准备租约。', 403), { code: 'CHAT_PREPARE_REVOKED' });
       if (fs.existsSync(this.prepareGuard)) {
         let current;
         try { current = JSON.parse(fs.readFileSync(this.prepareGuard, 'utf8')); } catch { throw fail('回复准备锁无法核对，未新建页面。'); }
@@ -282,16 +254,16 @@ export class FriendInteractions {
       try {
         const chat = await this.getChat(); this.chat = chat;
         if (!chat?.state || !chat?.prepareChat) throw fail('回复通道准备入口尚未就绪。', 503);
-        if (!this.checkRevocation()) throw fail('好友互动总开关已关闭或正在维护，未准备回复通道。', 403);
+        if (this.closed || fs.existsSync(this.settingsGuard)) throw fail('回复设置正在维护，未准备回复通道。', 403);
         if (active(chat.state())) { this.clearWait(); this.status = 'running'; return this.state(); }
         if (automatic && (!chat.state().policy?.allowlist?.length || !await this.modelReady())) return this.state();
-        if (!this.checkRevocation()) throw fail('好友互动设置已变化，未自动准备回复通道。', 403);
+        if (this.closed || fs.existsSync(this.settingsGuard)) throw fail('回复设置已变化，未自动准备回复通道。', 403);
         const allowedBefore = JSON.stringify(chat.state().policy?.allowlist || []);
         const authorizePrepare = automatic ? async () => {
           controller.signal.throwIfAborted();
-          if (!this.checkRevocation()) throw Object.assign(fail('好友互动已关闭或正在维护，已取消自动准备。', 403), { code: 'CHAT_PREPARE_REVOKED' });
+          if (this.closed || fs.existsSync(this.settingsGuard)) throw Object.assign(fail('回复设置正在维护，已取消自动准备。', 403), { code: 'CHAT_PREPARE_REVOKED' });
           const configured = await this.modelReady();
-          if (!configured || !this.checkRevocation()) throw Object.assign(fail('模型或好友互动设置已变化，已取消自动准备。', 403), { code: 'CHAT_PREPARE_REVOKED' });
+          if (!configured || this.closed || fs.existsSync(this.settingsGuard)) throw Object.assign(fail('模型或回复设置已变化，已取消自动准备。', 403), { code: 'CHAT_PREPARE_REVOKED' });
           const current = JSON.parse(fs.readFileSync(path.join(this.stateDir, 'chat-policy.json'), 'utf8'));
           if (current?.version !== 1 || !Array.isArray(current.allowlist) || !current.allowlist.length || JSON.stringify(current.allowlist) !== allowedBefore) throw Object.assign(fail('许可名单已变化，已取消自动准备。', 403), { code: 'CHAT_PREPARE_REVOKED' });
           controller.signal.throwIfAborted(); return true;
@@ -300,7 +272,7 @@ export class FriendInteractions {
         const prepared = await chat.prepareChat({ signal: controller.signal, ...(automatic ? { automatic: true, authorizePrepare } : {}) });
         if (controller.signal.aborted) throw controller.signal.reason || fail('回复通道准备已取消。');
         if (prepared?.blocked || prepared?.loginRequired || prepared?.verificationRequired) { this.waitFor(Object.assign(new Error('专用聊天页需要登录或验证，未自动操作。'), { code: 'CHAT_LOGIN_REQUIRED' })); throw fail('专用聊天页需要登录或验证，未自动操作。', 409); }
-        if (!this.checkRevocation()) throw fail('好友互动总开关已关闭或正在维护，准备已停止。', 409);
+        if (this.closed || fs.existsSync(this.settingsGuard)) throw fail('回复设置正在维护，准备已停止。', 409);
         this.deferUntil = 0; this.clearWait();
         if (this.prepare?.token === token) this.prepare.phase = 'prepared';
         const settled = await this.reconcile();
