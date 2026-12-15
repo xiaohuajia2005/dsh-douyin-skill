@@ -20,6 +20,7 @@ import { createShutdownBudget } from './service/shutdown-budget.mjs';
 import { closeBrowserOnAbort } from './service/browser-session.mjs';
 // 2026-12-15 审计：转发/启动服务/写跨应用记忆改为一次性人工确认令牌（本机 CLI 签发）。
 import { consumeApproval } from './service/approval-tokens.mjs';
+import { authorizeScopedWrite } from './service/approval-tokens.mjs';
 // 迭代 13 起实现搬进 service/host-readiness.mjs，这里保留同名导出，外部调用方零改动。
 export { dedicatedHostReadiness };
 
@@ -546,7 +547,7 @@ export class BrowserController {
     return this.personaMemory;
   }
   getChatService() {
-    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=25'),import('./chat-service.mjs?v=41'),import('./usage-ledger.mjs?v=2')])
+    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=25'),import('./chat-service.mjs?v=42'),import('./usage-ledger.mjs?v=2')])
       .then(([{ChatBrowser},{ChatService},{UsageLedger}])=>{const stateDir=this.limits().stateDir,source=this.source==='dsh'?'dsh':'api';const service=new ChatService({stateDir,browser:new ChatBrowser({source:source==='dsh'?'dsh-chat':'api-chat'}),onPrepared:options=>this.releaseIdlePreparePage(options),observeSharedWork:input=>this.observeSharedWork(input),videoLimits:this.limits()});service.agent.personaMemory=this.getPersonaMemory();service.agent.getMemoryStore=()=>this.store();service.agent.usageLedger=new UsageLedger({stateDir});service.agent.source=source;return service;})
       .catch(error=>{this.chatPromise=null;throw error;});
     return this.chatPromise;
@@ -807,10 +808,16 @@ export class BrowserController {
         return this.watchStatusReader.state();
       }
       if (name==='douyin_interest_record') {
-        // 写跨应用共享记忆同样要一次性人工确认，模型不能自行往共享记忆里写内容。
-        const approval = consumeApproval({ stateDir: this.limits().stateDir, kind: 'memory-write' });
-        if (!approval.ok) return { ok: false, humanActionRequired: true, code: 'HUMAN_APPROVAL_REQUIRED', reason: '写入跨应用共享记忆需要本机一次性确认：在终端运行 node approve-action.mjs memory-write，10 分钟内有效。' };
-        return this.getPersonaMemory().updateAgentInterests({ evidenceId:args.evidenceId,topics:[{topic:args.topic,signal:args.signal}],reflection:args.reflection },{source:this.source==='dsh'?'dsh':'api'});
+        // 2026-12-15 第二轮：自动观看记兴趣走受限通道（interest-record），不再被通用 memory-write 人工令牌全局拦住。
+        // 通道只放行「引用本机已登记作品证据 + 当前入口来源」的兴趣更新；PersonaMemory 内部还会再核对证据归属。
+        const source = this.source==='dsh' ? 'dsh' : 'api';
+        const scoped = authorizeScopedWrite({ kind: 'interest-record', scope: { evidenceId: args.evidenceId, source } });
+        if (!scoped.ok) return { ok: false, code: scoped.code, humanActionRequired: false, reason: scoped.reason };
+        try {
+          return this.getPersonaMemory().updateAgentInterests({ evidenceId:args.evidenceId,topics:[{topic:args.topic,signal:args.signal}],reflection:args.reflection },{source});
+        } catch (error) {
+          return { ok: false, code: 'INTEREST_RECORD_REJECTED', humanActionRequired: false, reason: String(error?.message || error).slice(0, 200) };
+        }
       }
       if (name==='douyin_remember') {
         const approval = consumeApproval({ stateDir: this.limits().stateDir, kind: 'memory-write' });

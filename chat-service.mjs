@@ -1,11 +1,12 @@
 import { readFriendInteractionsEnabled, acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
 import { isAutomationOn } from './automation-switches.mjs';
 import { readMemorySharingPolicy } from './memory-sharing.mjs';
+import { authorizeScopedWrite } from './service/approval-tokens.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=21';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=22';
 import { SafetyGate, REDIRECT_NOTE, rejectionText } from './safety-gate.mjs?v=2';
 import { ownShareNotes } from './share-notes.mjs?v=1';
 import { receivedEventSummary } from './chat-events.mjs?v=1';
@@ -502,7 +503,7 @@ export class ChatService {
     void task.catch(()=>{if(this.runId&&!this.ownershipLost)this.log('group_video.worker_deferred',{code:'GROUP_VIDEO_WORKER_UNAVAILABLE'});}).finally(()=>{if(this.groupVideoDrain===task)this.groupVideoDrain=null;if(!this.running)this.release();});
   }
   async videoInspector() {
-    this.inspectorPromise??=import('./core.mjs?v=32').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
+    this.inspectorPromise??=import('./core.mjs?v=33').then(({BrowserController})=>new BrowserController({source:this.browser.controller?.source==='dsh-chat'?'dsh':'api'}));
     return this.inspectorPromise;
   }
   async chatMediaAdapter() {
@@ -1285,7 +1286,7 @@ export class ChatService {
         budget.attempts++; queue.generationAttempts = (queue.generationAttempts || 0) + 1; queue.state = 'model';
         while (Object.keys(queue.generationContexts).length > 32) delete queue.generationContexts[Object.keys(queue.generationContexts)[0]];
         this.watermarks.days[dayKey()] = (this.watermarks.days[dayKey()] || 0) + 1; this.persist();
-        try { const reply = await this.agent.reply({ messages: context, mediaObservations: [], conversation: { displayName: contact.name, isGroup: contact.isGroup }, watchRecall: this.watchRecallFor(context), signal }); signal.throwIfAborted(); queue.text = normalizeChatReplyText(reply.text); queue.usage = reply.usage; queue.replySource = 'one-current-context-regeneration'; }
+        try { const reply = await this.agent.reply({ messages: context, mediaObservations: [], conversation: { displayName: contact.name, isGroup: contact.isGroup }, watchRecall: this.watchRecallFor(context), recipientId: contact.id, signal }); signal.throwIfAborted(); queue.text = normalizeChatReplyText(reply.text); queue.usage = reply.usage; queue.replySource = 'one-current-context-regeneration'; }
         catch (error) { if (signal.aborted) throw error; this.backlogPause(mark, 'bounded-generation-failed'); return; }
       }
       queue.watermark = messageWatermark(messages, snapshot); this.persist();
@@ -1401,27 +1402,33 @@ export class ChatService {
     this.log('reply.sent', { recipientId: contact.id, text: imageDelivered ? '' : reply.text, ...(imageDelivered?{mediaType:'image'}:{}), messageId: delivery.messageId, usage: reply.usage }); return delivery;
   }
   memoryContextFor(contactId, messages = []) {
+    // 2026-12-15 第二轮：各来源独立隔离（本好友记忆星图 / 日报摘要 / 自己的观看兴趣），
+    // 任何一路（含 wiki 日报门禁、影子关闭）失败都不拖死其余记忆载入。
+    const query = (Array.isArray(messages) ? messages : []).filter(message => message.sender === 'incoming').slice(-6).map(message => message.text || message.media?.summary || '').join(' ').slice(0, 1200);
+    let context = '', summary = '', owner = '';
     try {
-      const query = messages.filter(message => message.sender === 'incoming').slice(-6).map(message => message.text || message.media?.summary || '').join(' ').slice(0, 1200);
-      const context = this.memory.contextFor(contactId, query, { limit: 8 });
-      let summary = '', owner = '';
+      context = this.memory.contextFor(contactId, query, { limit: 8 }) || '';
       try {
         const record = this.memory.contact(contactId);
-        // 2026-12-10：summary 与 context 前 8 条 facts 内容重复，去重后不再单独注入。\n        if (typeof record?.summary === 'string' && !context.includes(record.summary.trim().slice(0, 40))) summary = record.summary.trim().slice(0, 400);
+        // 2026-12-10：summary 与 context 前 8 条 facts 内容重复，去重后不再单独注入。
+        if (typeof record?.summary === 'string' && record.summary.trim() && !context.includes(record.summary.trim().slice(0, 40))) summary = record.summary.trim().slice(0, 400);
         if (typeof record?.name === 'string' && record.name.trim()) owner = `以下记忆只属于和「${record.name.trim()}」的往来，不要把别的好友的事混进来`;
       } catch { /* 摘要读不到就只给事实 */ }
+    } catch { /* 本好友记忆读不到时继续载入日报与兴趣 */ }
+    let digest = '';
+    try { digest = this.digestContextFor(contactId) || ''; } catch { digest = ''; }
+    let interests = [];
+    try {
       const snapshot = this.agent?.personaMemory?.snapshot?.();
-      const interests = (snapshot?.interests || []).filter(item => item.signal === 'like').slice(0, 5).map(item => String(item.topic || '').slice(0, 40)).filter(Boolean);
-      // 昨天/前天的日报：这是回答「昨天聊了啥」的唯一来源，短期窗口根本到不了昨天。
-      const digest = this.digestContextFor(contactId);
-      return [
-        owner,
-        digest,
-        summary ? '和这个人之前的对话概要（较早的内容，可以接着聊，不要逐字复述）：' + summary : '',
-        context,
-        interests.length ? '最近常看/喜欢：' + interests.join('、') : '',
-      ].filter(Boolean).join('\n').slice(0, 1600);
-    } catch { return ''; }
+      interests = (snapshot?.interests || []).filter(item => item.signal === 'like').slice(0, 5).map(item => String(item.topic || '').slice(0, 40)).filter(Boolean);
+    } catch { interests = []; }
+    return [
+      owner,
+      digest,
+      summary ? '和这个人之前的对话概要（较早的内容，可以接着聊，不要逐字复述）：' + summary : '',
+      context,
+      interests.length ? '最近常看/喜欢：' + interests.join('、') : '',
+    ].filter(Boolean).join('\n').slice(0, 1600);
   }
   // 日报落在知识库（DOUYIN_WIKI_ROOT 或 ~/.dsh/douyin-wiki）的 digest/YYYY/MM/ 下，人可以直接打开看。
   digestContextFor(contactId) {
@@ -1542,6 +1549,16 @@ export class ChatService {
   async captureMemory(contact, messages, signal) {
     if (this.memorySettings.enabled !== true) return;
     if (!Array.isArray(messages) || !messages.length) return;
+    // 2026-12-15 第二轮：当前好友自己的画像与会话记忆更新走受限通道（friend-profile / session-memory），
+    // 只允许写当前会话的 recipient，不经过通用 memory-write 人工令牌；跨收件人一律拒绝。
+    const scope = { recipientId: contact?.id, currentRecipientId: contact?.id };
+    for (const kind of ['friend-profile', 'session-memory']) {
+      const gate = authorizeScopedWrite({ kind, scope });
+      if (!gate.ok) {
+        try { this.log('memory.scope_rejected', { recipientId: String(contact?.id || '').slice(0, 20), kind, code: gate.code, message: String(gate.reason || '').slice(0, 120) }); } catch { /* 诊断日志失败不阻止流程 */ }
+        return;
+      }
+    }
     try {
       const record = this.memory.contact(contact.id, contact.name);
       record.pending = (Number(record.pending) || 0) + 1;
@@ -1763,7 +1780,7 @@ export class ChatService {
     // 快照可能落后于刚落盘的那条：本地水位里最近发过的话也并进来，避免漏拦。
     const targetMark = this.watermarks.contacts?.[target.contact.id];
     const recentOutgoing = [...recentOutgoingTexts(target.messages, 30), ...recentOutgoingTexts(targetMark?.context, 30)].slice(-40);
-    const reply = await this.agent.reply({ messages: proactiveContext, mediaObservations: proactiveMedia, conversation: { displayName: target.contact.name, isGroup: target.contact.isGroup === true }, purpose: 'proactive', proactiveKind, proactiveLastText, avoidTexts: recentOutgoing, memeContext: this.memeContextFor(proactiveContext), trends, styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(target.contact.id, proactiveContext), signal });
+    const reply = await this.agent.reply({ messages: proactiveContext, mediaObservations: proactiveMedia, conversation: { displayName: target.contact.name, isGroup: target.contact.isGroup === true }, purpose: 'proactive', proactiveKind, proactiveLastText, avoidTexts: recentOutgoing, memeContext: this.memeContextFor(proactiveContext), trends, styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(target.contact.id, proactiveContext), recipientId: target.contact.id, signal });
     const generated = Array.isArray(reply?.texts) ? reply.texts.filter(text => typeof text === 'string' && text.trim()).slice(0, Math.max(1, Math.min(2, cfg.maxMessages))) : [];
     const repeats = repeatedTexts(generated, recentOutgoing);
     const texts = generated.filter(text => !repeats.includes(text));
@@ -1968,7 +1985,7 @@ export class ChatService {
       this.log('reply.followup_skipped', { recipientId: contact.id, messageId: candidate.reply.id, videoId: candidate.videoId, reason: '内容安全判定为高风险，不补答。', risk: safety.risk_level });
       return false;
     }
-    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal });
+    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', recipientId: contact.id, signal });
     signal.throwIfAborted();
     const delivered = await this.deliverReply(contact, mark, reply, messages, signal, snapshot);
     if (delivered?.confirmed === true) {
@@ -2267,7 +2284,7 @@ export class ChatService {
           const safetyReject = safety?.action === 'reject';
           const reply = safetyReject
             ? { text: rejectionText(this.safety.policy()), usage: null, safetyRejected: true }
-            : await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', signal }); signal.throwIfAborted();
+            : await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', recipientId: contact.id, signal }); signal.throwIfAborted();
           const tModelEnd = Date.now();
           // 认不出具体专名时模型会要求临时查一次；把查了什么、有没有查到留成可核对记录。
           if (this.agent.lastWebLookup) this.log('reply.web_lookup', { recipientId: contact.id, ...this.agent.lastWebLookup });

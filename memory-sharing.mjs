@@ -52,3 +52,25 @@ export function isMemoryShareable(item, policy = MEMORY_SHARING_DEFAULTS) {
   }
   return false;
 }
+
+// 2026-12-15 第二轮：跨收件人隔离。共享记忆里带收件人标记的条目（recipientId / contactId 等）
+// 只在对应好友的回复里可见；没有收件人标记的公共资料（自己的观看记录、人工确认的共享笔记）
+// 仍由 isMemoryShareable 决定。谁也不能拿一个好友的会话去读另一个好友的专属条目。
+const RECIPIENT_METADATA_FIELDS = Object.freeze(['recipientId', 'contactId', 'currentRecipientId', 'recipient', 'targetRecipientId']);
+
+export function memoryRecipientOf(item) {
+  if (!item || typeof item !== 'object') return '';
+  const meta = item.metadata && typeof item.metadata === 'object' ? item.metadata : {};
+  for (const field of RECIPIENT_METADATA_FIELDS) {
+    if (typeof meta[field] === 'string' && meta[field].trim()) return meta[field].trim();
+  }
+  if (typeof item.recipientId === 'string' && item.recipientId.trim()) return item.recipientId.trim();
+  return '';
+}
+
+export function isMemoryVisibleToRecipient(item, recipientId) {
+  const owner = memoryRecipientOf(item);
+  // 未绑定收件人的公共记忆不因收件人过滤而消失；绑定收件人的必须精确匹配当前好友。
+  if (!owner) return true;
+  return typeof recipientId === 'string' && recipientId.trim().length > 0 && owner === recipientId.trim();
+}

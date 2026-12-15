@@ -25,6 +25,47 @@ export const APPROVAL_KINDS = Object.freeze({
   'memory-write': '写入跨应用共享记忆',
 });
 
+// 2026-12-15 第二轮：受限写入通道（不是人工令牌，也不由 CLI 签发）。
+// 只允许宿主在限定范围内自动写「当前好友自己的画像 / 当前会话记忆 / 自己的观看兴趣」，
+// 不能借它写任意跨应用共享记忆或别的收件人。三类写入各自有明确 kind 和范围校验。
+export const SCOPED_WRITE_KINDS = Object.freeze({
+  'friend-profile': '更新当前好友画像（仅限当前 recipient）',
+  'session-memory': '更新当前好友的会话记忆（仅限当前 recipient）',
+  'interest-record': '按已核对的作品证据更新自己的兴趣',
+});
+export const RECIPIENT_ID_PATTERN = /^conv:[a-f0-9]{64}$/;
+export const EVIDENCE_ID_PATTERN = /^video:[a-f0-9]{64}$/;
+
+export function authorizeScopedWrite({ kind, scope = {} } = {}) {
+  if (!Object.hasOwn(SCOPED_WRITE_KINDS, kind)) {
+    return { ok: false, code: 'SCOPED_WRITE_UNKNOWN', humanActionRequired: false, reason: `未知的受限写入类型：${String(kind)}。` };
+  }
+  if (kind === 'interest-record') {
+    const evidenceId = typeof scope?.evidenceId === 'string' ? scope.evidenceId : '';
+    const source = typeof scope?.source === 'string' ? scope.source : '';
+    if (!EVIDENCE_ID_PATTERN.test(evidenceId)) {
+      return { ok: false, code: 'SCOPED_WRITE_SCOPE', humanActionRequired: false, reason: '兴趣记录必须引用本机已登记的作品证据（evidenceId）。' };
+    }
+    if (!['api', 'dsh'].includes(source)) {
+      return { ok: false, code: 'SCOPED_WRITE_SCOPE', humanActionRequired: false, reason: '兴趣记录来源必须是 api 或 dsh。' };
+    }
+    return { ok: true, kind, channel: 'scoped', scope: { evidenceId, source } };
+  }
+  const recipientId = typeof scope?.recipientId === 'string' ? scope.recipientId : '';
+  const currentRecipientId = typeof scope?.currentRecipientId === 'string' ? scope.currentRecipientId : '';
+  if (!RECIPIENT_ID_PATTERN.test(recipientId) || !RECIPIENT_ID_PATTERN.test(currentRecipientId)) {
+    return { ok: false, code: 'SCOPED_WRITE_SCOPE', humanActionRequired: false, reason: '当前好友写入必须有合法的 recipientId 与当前会话 recipientId。' };
+  }
+  if (recipientId !== currentRecipientId) {
+    return { ok: false, code: 'CROSS_RECIPIENT_REJECTED', humanActionRequired: false, reason: '不能借当前会话通道写入其他好友的资料。' };
+  }
+  return { ok: true, kind, channel: 'scoped', scope: { recipientId } };
+}
+
+export function describeScopedWriteKinds() {
+  return Object.entries(SCOPED_WRITE_KINDS).map(([kind, label]) => `${kind}：${label}`).join('\n');
+}
+
 const isKind = (kind) => typeof kind === 'string' && Object.hasOwn(APPROVAL_KINDS, kind);
 
 const payloadOf = (value) => {

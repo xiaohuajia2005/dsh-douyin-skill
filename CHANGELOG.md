@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.4.60（2026-12-15 记忆读/写分范围）
+
+- **回复按 recipient 载入记忆，且各来源互不拖死。** `chat-service.memoryContextFor(contactId)` 把本好友记忆星图（`memory-star.json` facts/summary）、本好友近两日日报摘要、自己的观看兴趣分段独立容错；修复摘要注入被误写进注释导致从未生效的问题。`chat-agent.sharedReplyContext` 新增 `recipientId` 参数：共享记忆里带 `recipientId / contactId / currentRecipientId / recipient / targetRecipientId` 标记的条目只给对应好友，未绑定的公共资料（自己的观看记录等）照常由共享策略决定；`agent.reply` 增加 `recipientId`，chat-service 四处调用（主回复、补答、主动问候、重生成）都传入当前好友 id。`dsh-douyin-wiki` 依旧只有影子落盘，好友页/素材页不注入。
+- **写拆分受限通道。** `service/approval-tokens.mjs` 新增 `SCOPED_WRITE_KINDS`（`friend-profile` / `session-memory` / `interest-record`）与 `authorizeScopedWrite`：前两者必须 `recipientId === currentRecipientId` 且为合法 `conv:<64hex>`，后者必须 `video:<64hex>` 证据 + `api|dsh` 来源；这些 kind 不能由 CLI 签发，也不会被通用 `memory-write` 令牌拦住。`chat-service.captureMemory` 更新当前好友画像/会话记忆前先过受限校验，非法 recipient 直接拒绝并记 `memory.scope_rejected`；`core.mjs` 的 `douyin_interest_record` 改走 `interest-record` 受限通道（仍由 `PersonaMemory.updateAgentInterests` 核对证据归属）。`douyin_remember` 的跨应用共享记忆写入继续要求 `memory-write` 人工令牌；转发/启动服务仍要求人工令牌。
+- **主动问候场景收紧。** 当前状态文件 `proactive-chat.json` 增加 `scenes: { replyPending: true, greet: false, staleGreet: false }`（总开关仍关闭）。`share/comment/greet` 与 `friend-interactions-policy` 保持关闭；`DOUYIN_LOG_MESSAGE_BODY` 保持不启用。
+- **测试 884 → 895（新增 2 个文件、11 条）**：`scoped-writes.test.mjs`（5 条：受限 kind 隔离、不建人工令牌、跨收件人拒绝、兴趣证据校验、通用 memory-write 保持）、`memory-recipient-scope.test.mjs`（6 条：共享记忆跨收件人过滤、QQ 原始历史默认不进、store 故障不拖死、MemoryStar 按 recipient 载入、日报/兴趣/wiki 失败不卡死、captureMemory 受限通道）。全量 895 绿。
+
 ## 1.4.59（2026-12-15 审计加固）
 
 - **止损：四类自动外发独立总开关。** 新增 `automation-switches.mjs`（`reply/share/comment/greet`，文件缺失默认开、损坏全关）与 CLI `automation-switch.mjs`；`chat-service.begin/poll/runProactiveChat`、`autonomous-share.allowed`、`autonomous-comments.allowed`、`friend-interactions.reconcile` 全部接入。自主分享恢复硬上限：每日默认 3 次（1–10）、同一收件人默认 24 小时冷却（1–168）、默认 23–8 点安静时段；旧配置缺字段按默认值补齐。
