@@ -5,6 +5,7 @@ import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
 import { acquireStateLock } from './service/state-lock.mjs';
 import { isAutomationOn } from './automation-switches.mjs';
+import { consumeApproval } from './service/approval-tokens.mjs';
 
 const defaults = () => ({ version: 1, enabled: true });
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
@@ -171,6 +172,16 @@ export class FriendInteractions {
     if (chatState.contacts?.some(item => ['inflight', 'delivery-uncertain'].includes(item.status))) throw fail('好友互动有未确认发送，请先核对原收据；不会重置或重发。');
     if (!await this.modelReady()) { this.status = 'waiting-model'; this.lastError = ''; return; }
     if (!this.checkRevocation()) { await this.disable(); return; }
+    // 2026-12-15 第三轮：定时/自动 chat.start 与 douyin_chat_start 工具共用一次性人工确认令牌（chat-start）。
+    // 只打开 reply 与好友互动总开关不再等于无令牌自动启动聊天：缺令牌就停在 waiting，不发请求、不建基线。
+    const approval = consumeApproval({ stateDir: this.stateDir, kind: 'chat-start' });
+    if (!approval.ok) {
+      this.status = 'waiting';
+      this.waitReason = '启动私信自动回复服务需要本机一次性确认：在终端运行 node approve-action.mjs chat-start，10 分钟内自动启动。';
+      this.lastErrorCode = 'CHAT_START_APPROVAL_REQUIRED';
+      this.lastError = ''; this.nextRetryAt = null;
+      return;
+    }
     const abort = new AbortController(); this.startAbort = abort; this.status = 'starting';
     try {
       await this.startChat(this.chat, { signal: abort.signal });

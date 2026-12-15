@@ -1,5 +1,11 @@
 # 更新记录
 
+## 1.4.61（2026-12-15 定时启动补令牌 + 兴趣证据口径复验）
+
+- **定时/自动 `chat.start` 补 `chat-start` 一次性人工令牌。** `friend-interactions.mjs` 的 `apply()` 在调用 `startChat` 前执行 `consumeApproval({ stateDir, kind: 'chat-start' })`：只打开 `automation-switches.reply` 与 `friend-interactions-policy.enabled` 不再等于无令牌自动拉起私信回复服务；缺令牌、过期或已用过时停在 `waiting`（`lastErrorCode: CHAT_START_APPROVAL_REQUIRED`，提示在终端运行 `node approve-action.mjs chat-start`），不调用 `startChat`、不建基线。reply 总开关关闭、好友互动总开关关闭或服务已在运行时检查在前，不会顺手消耗令牌；令牌一次一用，服务掉线后需重新签发。与 `douyin_chat_start` 工具共用同一类令牌。
+- **用自动观看真实数据复验 `douyin_interest_record` 入参口径。** 真实运营数据（2026-12-15 检查）：953 条观察证据全部为 `video:` + 64 位小写 hex（长度 70，无例外），`sources` 仅 `dsh`；253 条兴趣证据全部命中同格式、均能在观察表中找到且来源一致（缺失 0、来源不符 0）。DSH 入口（自动观看运行处，`source='dsh'`）走受限通道 → `updateAgentInterests` 在临时副本上离线复验一次成功，不产生 `INTEREST_RECORD_REJECTED`；跨入口（`api` 引用仅 `dsh` 记录的观察）会被 `PersonaMemory` 拒绝并返回带原因的 `INTEREST_RECORD_REJECTED`（非静默，不写入）；传纯数字作品 ID 等错误编号在受限通道即返回 `SCOPED_WRITE_SCOPE`。
+- **测试 895 → 905（新增 2 个文件、10 条）**：`chat-start-approval.test.mjs`（6 条：无令牌不启动、签发后一次消费并启动且二次需新令牌、过期不放行、reply 关闭不消耗、好友互动关闭不消耗、服务在运行不消耗）、`interest-record-evidence.test.mjs`（4 条：自动观看形状证据 DSH 入口一次写入成功、跨入口明确拒绝且有原因、错误编号走 SCOPE、直写路径同口径）。全量 905 绿。
+
 ## 1.4.60（2026-12-15 记忆读/写分范围）
 
 - **回复按 recipient 载入记忆，且各来源互不拖死。** `chat-service.memoryContextFor(contactId)` 把本好友记忆星图（`memory-star.json` facts/summary）、本好友近两日日报摘要、自己的观看兴趣分段独立容错；修复摘要注入被误写进注释导致从未生效的问题。`chat-agent.sharedReplyContext` 新增 `recipientId` 参数：共享记忆里带 `recipientId / contactId / currentRecipientId / recipient / targetRecipientId` 标记的条目只给对应好友，未绑定的公共资料（自己的观看记录等）照常由共享策略决定；`agent.reply` 增加 `recipientId`，chat-service 四处调用（主回复、补答、主动问候、重生成）都传入当前好友 id。`dsh-douyin-wiki` 依旧只有影子落盘，好友页/素材页不注入。
