@@ -9,7 +9,7 @@ import { AutonomousWatch, WATCH_LIMITS, isRecoverable } from '../autonomous-watc
 
 const source = readFileSync(new URL('../autonomous-watch.mjs', import.meta.url), 'utf8');
 
-const videoState = Object.freeze({ pageKind: 'video', livePreview: null, video: { id: '7400000000000000001', readyState: 4, paused: false } });
+const videoState = Object.freeze({ pageKind: 'video', livePreview: null, video: { id: '7400000000000000001', readyState: 4, paused: false, duration: 30, time: 0 } });
 const liveState = Object.freeze({ pageKind: 'live-preview', livePreview: { recognized: true, source: 'active-feed-live-card', scope: 'recommend-feed', roomId: null }, video: null });
 
 const watcher = (overrides = {}) => ({

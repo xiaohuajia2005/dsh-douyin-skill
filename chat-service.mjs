@@ -6,8 +6,10 @@ import { authorizeScopedWrite } from './service/approval-tokens.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
+import { scheduleVideoPostprocess } from './video-lite-hook.mjs?v=1';
 import { randomUUID, createHash } from 'node:crypto';
-import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=22';
+import { ChatAgent, normalizeChatReplyText } from './chat-agent.mjs?v=24';
+import { wikiInjectionFor, wikiQueryFromMessages } from './wiki-bridge.mjs?v=1';
 import { SafetyGate, REDIRECT_NOTE, rejectionText } from './safety-gate.mjs?v=2';
 import { ownShareNotes } from './share-notes.mjs?v=1';
 import { receivedEventSummary } from './chat-events.mjs?v=1';
@@ -30,7 +32,7 @@ import { buildReplyTiming } from './service/reply-timing.mjs';
 import { createShutdownBudget } from './service/shutdown-budget.mjs';
 import { shutdownAbortError, markBrowserGone, isRecoverableStart } from './service/browser-session.mjs';
 import { recentOutgoingTexts, repeatedTexts, repeatSkipStep, repeatGaveUp } from './service/proactive-repeat.mjs';
-import { greetEligibility, buildGreetMessages, describeGreetSkip, isPlatformNotice } from './service/proactive-context.mjs';
+import { greetEligibility, buildGreetMessages, describeGreetSkip, isPlatformNotice, proactiveIntervalGate, PROACTIVE_GREET_INTERVAL_HOURS } from './service/proactive-context.mjs';
 import { digestRoot, digestDay, collectDayTranscript, normalizeDigestReply, writeDayDigest, readDayDigest, recentDigestLines } from './service/day-digest.mjs?v=1';
 import { appendEventLog, eventBodiesEnabled, recentEventLog, readEventLinesForDay } from './service/event-log.mjs';
 import { greetAuditDue, buildGreetAudit, describeGreetAudit, GREET_AUDIT_FILE } from './service/greet-audit.mjs';
@@ -55,6 +57,7 @@ import { acquireStateLock, processAlive as alive } from './service/state-lock.mj
 import { limitReadsPerPoll } from './service/poll-throttle.mjs';
 import { composerGuard } from './chat/composer-guard.mjs';
 import { shouldLogCatchUpSkip } from './chat/catchup-notice.mjs';
+import { completenessWaitState, COMPLETENESS_WAIT_MS } from './chat/completeness.mjs';
 
 const basePolicy = () => ({ version: 1, enabled: false, allowlist: [], dailyReplyLimit: null });
 // 「正在启动」必须同时是「进程还活着」。崩溃或强杀留下的 chat-loop.lock 会一直写着
@@ -72,9 +75,17 @@ const load = (file, fallback) => fs.existsSync(file) ? JSON.parse(fs.readFileSyn
 // 要命中「这个腿怎么样」「这丝袜是不是很修腿型」；不该命中「你说过这种你很喜欢」「怎么不回我信息」。
 // 12-14 补：「你看了这个视频吗，有什么感想吗？」此前一个分支都不命中——原正则只认紧挨着的
 // 「看了吗」，中间插了「这个视频」就漏了，对方明说要感想也只回了封面。
-const ASK_MEDIA_DETAIL = /(?:这个|这条|那个|这|刚才|刚发).{0,10}(?:怎么样|好看|如何|什么感觉|什么感想|行不行)|(?:腿|腰|身材|脸|衣服|穿搭|袜|裙|发型|动作|舞|镜头|画面|背景|声音|音乐).{0,8}(?:怎么样|如何|好看|什么|是不是|很|挺|一般|不行)|(?:看了吗|看到吗|看到没|看清楚|读到吗|有印象)|看(?:了|过|完).{0,8}(?:吗|嘛|没有)|有(?:什么|啥)(?:感想|感觉|想法)|观后感|(?:觉得|认为|感觉).{0,6}(?:怎么样|如何|咋样)/u;
+// 2026-12-18：好友只说「你看一下这个视频」「点进去看看」时也是明确要我们看，
+// 此前只认「看了吗/怎么样」导致评论分享卡片+这类请求停在封面，甚至回「打不开」。
+const ASK_MEDIA_DETAIL = /(?:这个|这条|那个|这|刚才|刚发).{0,10}(?:怎么样|好看|如何|什么感觉|什么感想|行不行)|(?:腿|腰|身材|脸|衣服|穿搭|袜|裙|发型|动作|舞|镜头|画面|背景|声音|音乐).{0,8}(?:怎么样|如何|好看|什么|是不是|很|挺|一般|不行)|(?:看了吗|看到吗|看到没|看清楚|读到吗|有印象)|看(?:了|过|完).{0,8}(?:吗|嘛|没有)|有(?:什么|啥)(?:感想|感觉|想法)|观后感|(?:觉得|认为|感觉).{0,6}(?:怎么样|如何|咋样)|(?:看|瞧|瞅|康)(?:一下|一看|一眼|看|下|瞧|瞅)(?:(?:这个|这条|那个|那条|这|那)(?:视频|作品|片子)?|视频|作品|片子)|(?:点进去|点开|打开|进去)(?:看看|看一下|看下|看|瞅瞅|瞧瞧)|(?:视频|作品|片子).{0,8}(?:看一下|看看|看下|瞅瞅|瞧瞧|看了)/u;
 export function asksAboutMedia(text) {
   return typeof text === 'string' && text.trim().length > 0 && text.length <= 500 && ASK_MEDIA_DETAIL.test(text);
+}
+// 同一批来消息里，卡片本身可能没有文字，好友的要求是紧跟着单独一条文字（如「你看一下这个视频」）。
+// 只要本批还有一条非媒体文字明确要求看，就把这张新分享卡片当作“请你看”处理（仍受每日视频配额约束）。
+export function sharedViewRequested(messages, item) {
+  if (asksAboutMedia(item?.text)) return true;
+  return (Array.isArray(messages) ? messages : []).some(entry => entry && entry.id !== item?.id && entry.sender === 'incoming' && !entry.media && asksAboutMedia(entry.text));
 }
 // 分享视频"还没读画面"的待深读窗口。一次对话往往隔几十分钟才回到那条视频上，
 // 10 分钟会把正常追问挡在外面；真正的闸门是每天读视频的配额。
@@ -204,6 +215,7 @@ export class ChatService {
     this.watermarks = load(this.watermarkFile, { version: 1, contacts: {}, days: {} });
     this.running = false; this.busy = false; this.timer = null; this.abort = null; this.starting = null; this.runId = null; this.heartbeat = null; this.ownershipLost = false;
     this.pollRequested = false; this.pollScheduled = null; this.incomingPriority = new Set(); this.incomingUnsubscribe = null; this.notificationsTask = null; this.notificationCleanup = null; this.lastFullScanAt = 0; this.unreadProbeUnavailable = false; this.pollCursor = 0;
+    this.completenessTimers = new Map();
     this.events = [];
     this.replyQualifications = new Map(); this.supersededQualifications = new Map();
     this.groupVideos = groupVideoInbox ?? (typeof observeSharedWork === 'function' && videoLimits && typeof agent.inspectSharedVideo === 'function' ? new GroupVideoInbox({ stateDir }) : null);
@@ -255,6 +267,20 @@ export class ChatService {
       result.push({ message: structuredClone(message), fingerprint: entry.fingerprint, qualified: true, originalEligibleForReply: true });
     }
     return result;
+  }
+  // 2026-12-16：消息完整性等待可能被新消息续期、总共超过 5 分钟。给仍在本轮待答里的
+  // 已核实 incoming 续一下回复资格（只续原本就有效的条目，不新造资格）。
+  refreshReplyQualificationsForHold(contact, messages, pendingIds = []) {
+    const now = Date.now();
+    for (const id of pendingIds) {
+      const message = messages.find(item => item.id === id);
+      if (!message || message.sender !== 'incoming') continue;
+      const key = contact.id + '\0' + id, entry = this.replyQualifications.get(key);
+      if (!entry || entry.runId !== this.runId || !matchesAuthorizedContact(entry.contact, contact) || !matchesAuthorizedContact(contact, entry.contact)) continue;
+      if (entry.message?.id !== message.id || entry.fingerprint !== messageFingerprint(message)) continue;
+      entry.expiresAt = now + 5 * 60_000;
+      entry.message = structuredClone(message);
+    }
   }
   queueSuperseded(contact, mark, incoming, messages) {
     this.rememberReplyQualifications(contact, messages);
@@ -648,7 +674,9 @@ export class ChatService {
       if (deep !== true) {
         result.sharedWork = { videoId: message.media.videoId ?? null, title: message.media.title ?? null, author: message.media.author ?? null, isPhotoGallery: message.media.isPhotoGallery === true };
         result.understandingScope = 'card-metadata-only';
-        result.note = '这轮只读了分享卡片的封面和标题，没有播放作品；就着封面和标题自然聊，不要描述视频里的内容，也不要说自己没看到或没看清。';
+        result.note = message.media.shareKind === 'comment'
+          ? '这轮只读了评论分享卡片的封面、标题和评论原话，没有播放作品；可以顺着评论原话、封面和标题自然聊，不要描述视频里的内容，也不要说自己没看到或没看清。'
+          : '这轮只读了分享卡片的封面和标题，没有播放作品；就着封面和标题自然聊，不要描述视频里的内容，也不要说自己没看到或没看清。';
         return result;
       }
       const limiter = this.videoLimits ?? (await this.videoInspector()).limits();
@@ -768,6 +796,19 @@ export class ChatService {
         // 自检：scope 声称做过分时采样，却一帧都没有交给模型 —— 证据不自洽，单独留痕供巡检。
         if (/sampling/.test(String(result.understandingScope || '')) && attachedFrames < 1) {
           this.log('video.evidence_inconsistent', { recipientId: id, messageId, videoId: resolved.videoId, attachedFrames, sampledFrames: sampledFrameTotal, scope: result.understandingScope, source: openedByInspector ? 'public-link' : 'shared-card' });
+        }
+        // 2026-12-17 dsh-video-lite：观察完成后异步落本地 OCR 证据与候选（只读已采帧，零模型调用；失败只记日志，不影响回复）。
+        try {
+          scheduleVideoPostprocess(this, {
+            recipientId: id, messageId, videoId: resolved.videoId, url: resolved.url ?? null,
+            author: resolved.author ?? null, title: resolved.title ?? null,
+            scope: result.understandingScope,
+            frames: result.frames,
+            observation: { playbackProgressSeconds: result.sharedWork?.observation?.playbackProgressSeconds ?? observed?.observation?.playbackProgressSeconds ?? null, fullVideoObserved: observed?.watchOutcome?.fullVideoObserved === true || result.watchOutcome?.fullVideoObserved === true, segments: observed?.observation?.segments ?? result.sharedWork?.observation?.segments ?? null },
+            totalDurationSec: observed?.state?.video?.duration ?? result.sharedWork?.state?.video?.duration ?? null,
+          });
+        } catch (hookError) {
+          this.log('video.lite.failed', { recipientId: id, messageId, videoId: resolved.videoId, message: redact(String(hookError?.message ?? hookError), [this.config?.apiKey]).slice(0, 160) });
         }
       }catch(error) {signal?.throwIfAborted();if(onVideoObservation)throw error;result.note=`分享卡片已读取，作品观察未完成：${redact(error.message,[this.config.apiKey])}`;this.log('video.observation_failed', { recipientId: id, messageId, videoId: resolved?.videoId ?? null, message: redact(error.message, [this.config.apiKey]).slice(0, 300) });}
       finally { if (sharedObservation) { try { limiter.endSharedObservation(); } catch { /* 放行标记清理失败不影响已完成的观察。 */ } } if (openedByInspector) await inspector.execute('douyin_pause', {}, { signal }).catch(() => {}); }
@@ -935,6 +976,42 @@ export class ChatService {
     // 守门人复用同一条通道：宿主在启动前才把提供器注入进来，构造时往往还没有。
     if (this.safety) { this.safety.provider = provider; this.safety.noChannelNoted = false; }
   }
+  // 2026-12-16：回复前「消息完整性」判断的等待与唤醒。
+  clearCompletenessWake(contactId) {
+    const timer = this.completenessTimers?.get(contactId);
+    if (timer) clearTimeout(timer);
+    this.completenessTimers?.delete(contactId);
+  }
+  scheduleCompletenessWake(contactId, deadlineAt, deadlineMs) {
+    if (!this.completenessTimers) this.completenessTimers = new Map();
+    this.clearCompletenessWake(contactId);
+    if (!this.running || this.abort?.signal.aborted) return;
+    const deadline = Number.isFinite(deadlineMs) ? deadlineMs : Date.parse(deadlineAt || '');
+    if (!Number.isFinite(deadline)) return;
+    const timer = setTimeout(() => {
+      this.completenessTimers?.delete(contactId);
+      if (!this.running || this.abort?.signal.aborted) return;
+      if (!this.policy.allowlist.some(contact => contact.id === contactId)) return;
+      this.incomingPriority.add(contactId);
+      this.requestPoll();
+    }, Math.max(0, deadline - Date.now()) + 50);
+    timer.unref?.();
+    this.completenessTimers.set(contactId, timer);
+  }
+  restoreCompletenessTimers() {
+    if (!this.completenessTimers) this.completenessTimers = new Map();
+    for (const timer of this.completenessTimers.values()) clearTimeout(timer);
+    this.completenessTimers.clear();
+    if (!this.running || this.abort?.signal.aborted) return;
+    for (const contact of this.policy.allowlist) {
+      const hold = this.watermarks.contacts?.[contact.id]?.completenessWait;
+      if (!hold || !Array.isArray(hold.ids) || !hold.ids.length) continue;
+      const deadline = Date.parse(hold.deadlineAt || '');
+      if (!Number.isFinite(deadline)) continue;
+      if (deadline <= Date.now()) this.incomingPriority.add(contact.id);
+      else this.scheduleCompletenessWake(contact.id, hold.deadlineAt, deadline);
+    }
+  }
   notifyIncoming(recipientId) {
     if (recipientId !== undefined && !this.policy.allowlist.some(contact => contact.id === recipientId)) return false;
     if (!this.running || this.abort?.signal.aborted) return false;
@@ -961,6 +1038,7 @@ export class ChatService {
     this.stopPolling();
     this.lastFullScanAt = 0;
     this.unreadProbeUnavailable = false;
+    this.restoreCompletenessTimers();
     const runId = this.runId, signal = this.abort.signal;
     this.timer = setInterval(() => this.requestPoll(), this.pollIntervalMs); this.timer.unref?.();
     if (typeof this.browser.subscribeIncoming === 'function') {
@@ -980,6 +1058,7 @@ export class ChatService {
   }
   stopPolling() {
     clearInterval(this.timer); this.timer = null;
+    if (this.completenessTimers) { for (const timer of this.completenessTimers.values()) clearTimeout(timer); this.completenessTimers.clear(); }
     this.incomingPriority.clear();
     this.pollRequested = false; this.pollScheduled = null;
     const unsubscribe = this.incomingUnsubscribe; this.incomingUnsubscribe = null;
@@ -1742,7 +1821,11 @@ export class ChatService {
         if (Number.isFinite(failedAt) && now - failedAt < Math.max(1, Number(cfg.failureCooldownMinutes) || 20) * 60_000) continue;
       }
       const record = state.contacts[contact.id];
-      if (record && record.day === day && Number(record.count) >= Math.max(1, cfg.perContactPerDay)) continue;
+      const greetIntervalHours = Number(cfg.greetIntervalHours) > 0 ? Number(cfg.greetIntervalHours) : PROACTIVE_GREET_INTERVAL_HOURS;
+      // 2026-12-16：滚动 24 小时（按上次实际发出时间），不再按自然日放行；旧记录没有 lastSentAt 才退回当日计数。
+      const greetInterval = proactiveIntervalGate({ lastSentAt: record?.lastSentAt, now, intervalHours: greetIntervalHours });
+      if (!greetInterval.ok) continue;
+      if (!record?.lastSentAt && record && record.day === day && Number(record.count) >= Math.max(1, cfg.perContactPerDay)) continue;
       const mark = this.watermarks.contacts?.[contact.id];
       if (mark && (mark.status === 'paused' || mark.identityReviewRequired === true || (mark.pending?.phase && !['handled-by-user', 'superseded'].includes(mark.pending.phase)))) continue;
       let snapshot;
@@ -1756,6 +1839,11 @@ export class ChatService {
       const lastAt = last.sentAt || last.timestamp;
       // 平台互关提示不是对方的话：当作「最后一条是自己发的」，别让它占住补答窗口。
       const platformNotice = last.sender === 'incoming' && isPlatformNotice(last.text);
+      // 2026-12-16：最后一条是本人发出且好友未回复，24 小时内不再主动问候（平台互关提示不算我方发言）。
+      if (!platformNotice) {
+        const replyInterval = proactiveIntervalGate({ lastSender: last.sender, lastMessageAt: lastAt, now, intervalHours: greetIntervalHours });
+        if (!replyInterval.ok) { this.noteProactiveSkip(contact.id, replyInterval.reason); continue; }
+      }
       const eligibility = greetEligibility({ sender: platformNotice ? 'outgoing' : last.sender, at: lastAt, now, minIdleHours: cfg.minIdleHours, catchUpMaxAgeHours: catchUpHours });
       if (!eligibility.ok) { this.noteProactiveSkip(contact.id, describeGreetSkip(eligibility, { sender: last.sender, stamp: localStamp(lastAt), precision: last.dateEvidence?.precision })); continue; }
       const sceneKey = eligibility.code === 'stale-incoming' ? 'staleGreet' : last.sender === 'incoming' ? 'replyPending' : 'greet';
@@ -1932,6 +2020,7 @@ export class ChatService {
     if (age < minAgeMs || age > maxAgeMs) return null;
     if (typeof isReplyableMessage === 'function' && !isReplyableMessage(last)) return null;
     if (!Array.isArray(mark.seen) || !mark.seen.includes(last.id)) return null;
+    if (Array.isArray(mark.completenessWait?.ids) && mark.completenessWait.ids.includes(last.id)) return null;
     const record = mark.catchUp;
     if (record && record.id === last.id) {
       if (record.handled === true || (record.attempts || 0) >= maxAttempts) return null;
@@ -2001,7 +2090,8 @@ export class ChatService {
       this.log('reply.followup_skipped', { recipientId: contact.id, messageId: candidate.reply.id, videoId: candidate.videoId, reason: '内容安全判定为高风险，不补答。', risk: safety.risk_level });
       return false;
     }
-    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', recipientId: contact.id, signal });
+    const wikiContext = await wikiInjectionFor({ stateDir: this.stateDir, query: wikiQueryFromMessages(replyContext, 3), source: 'chat-followup', log: (event, payload) => this.log(event, payload) }).catch(() => '');
+    const reply = await this.agent.reply({ messages: replyContext, mediaObservations: observations, wikiContext, ownShareNotes: notes, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(replyContext.filter(item => item.sender === 'incoming')), purpose: 'follow-up', followUp: { dudText: candidate.dudText, question: candidate.question?.text || '' }, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', recipientId: contact.id, signal });
     signal.throwIfAborted();
     const delivered = await this.deliverReply(contact, mark, reply, messages, signal, snapshot);
     if (delivered?.confirmed === true) {
@@ -2022,6 +2112,17 @@ export class ChatService {
       return composerGuard(state.composer);
     } catch (error) { signal.throwIfAborted(); return null; }
   }
+  // 2026-12-16：主动问候/覆盖审计原来只在 poll 尾部执行；无未读、探针不可用或限流空轮时
+  // 前面的早期 return 会跳过它们，主动问候实际只剩每 10 分钟的 catchUpDue 轮次才可能跑到。
+  // 现在收进 poll 的内层 finally：提前结束也照常执行，各任务各自带节流。
+  async runPollHousekeeping(signal) {
+    try { await this.refreshTrends(signal); } catch (error) { this.log('trends.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
+    try { await this.runStyleLearning(signal); } catch (error) { this.log('style.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
+    try { await this.runProactiveChat(signal); } catch (error) { this.log('proactive.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
+    try { this.runGreetAuditIfDue(); } catch (error) { this.log('proactive.audit_failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
+    try { await this.runMemoryBackfill(signal); } catch (error) { this.log('memory.backfill_failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
+  }
+
   async poll() {
     if (!this.running) return;
     if(maintenanceActive(this.stateDir)){this.stop({preservePending:true,reason:'settings-update'});return;}
@@ -2031,6 +2132,7 @@ export class ChatService {
     this.assertOwned();
     this.pollRequested = false; this.busy = true; const signal = this.abort.signal;
     try {
+      try {
       // 安全暂停到期的会话在这里解除；暂停中的直接不读，别占走每轮只有两个的读取名额。
       this.safety.clearExpired();
       // 日报是后台活：不 await，别让这轮的两三次模型调用堵住回复。内部自带 10 分钟节流和并发锁。
@@ -2122,7 +2224,10 @@ export class ChatService {
           }
           const seen = new Set(mark.seen);
           const retry = this.takeSuperseded(contact, messages), retried = retry.incoming; delete mark.retry;
-          const qualified = this.qualifiedEvidence(contact, messages), qualifiedIds = new Set([...qualified.map(item => item.message.id), ...retry.qualifiedIncoming.map(item => item.message.id)]);
+          // 2026-12-16：完整性等待到期时，原先被扣住的 incoming 已经进过 seen，
+          // 要从回复资格缓存里把它们取回来当作本轮的待回应消息（而不是当成历史丢掉）。
+          const completenessHoldDue = completenessWaitState({ hold: mark.completenessWait, now: Date.now() }).expired;
+          const qualified = this.qualifiedEvidence(contact, messages, { includeSeen: completenessHoldDue }), qualifiedIds = new Set([...qualified.map(item => item.message.id), ...retry.qualifiedIncoming.map(item => item.message.id)]);
           restoreEvidence = { ...restoreEvidence, qualifiedIncoming: [...(restoreEvidence?.qualifiedIncoming || []), ...qualified, ...retry.qualifiedIncoming] };
           // 2026-12-14：窗口对齐没认出新尾巴时，对方刚发的消息会被当成加载出来的历史行丢掉，
           // 只能等十分钟一次的补答兜底（皖江哈士奇 21:31:23 的「你好。」迟了五分多钟）。
@@ -2143,6 +2248,13 @@ export class ChatService {
           } catch (error) { if (signal.aborted) throw error; catchUpItem = null; }
           const restoredIds=new Set(restored.map(item=>item.id));const recoveredById=new Map(recoveredLate.map(item=>[item.id,item]));const fresh=[...new Map([...restored,...retried,...discovered.filter(item=>!oldHistory.includes(item)&&!restoredIds.has(item.id)).map(item=>recoveredById.get(item.id)??item)].map(item=>[item.id,item])).values()];
           if (catchUpItem && !fresh.some(item => item.id === catchUpItem.id)) fresh.push(catchUpItem);
+          let completenessResumed = false;
+          if (completenessHoldDue) {
+            const holdIds = new Set(mark.completenessWait?.ids || []);
+            const held = qualified.filter(entry => holdIds.has(entry.message.id));
+            if (held.length) { for (const entry of held) if (!fresh.some(item => item.id === entry.message.id)) fresh.push(entry.message); completenessResumed = true; }
+            else { mark.completenessWait = null; this.persist(); }
+          }
           // 记下「谁把哪条作品发给了大肥鱼」，供自主分享回发前核对；失败只记事件，不影响收消息。
           // 首次扫描该会话时连页面已加载的历史卡片一起补录，升级后能挡住此前一个月内收到的作品；之后只看新消息。
           try {
@@ -2182,11 +2294,11 @@ export class ChatService {
           mark.context = [...mark.context, ...fresh.filter((item) => ['incoming', 'outgoing'].includes(item.sender) && !unsupported.includes(item) && supported(item) && !mark.context.some(previous => previous.id === item.id))].slice(-30); this.persist();
           const incoming = fresh.filter((item) => item.sender === 'incoming' && !unsupported.includes(item) && (contact.isGroup !== true || groupMessageAddressesFish(item, this.policy.groupMentionNames)));
           if (this.groupVideos && contact.isGroup === true) { try { const added=this.groupVideos.enqueue(contact,fresh.filter(item=>!unsupported.includes(item)));if(added)this.log('group_video.queued',{recipientId:contact.id,count:added}); } catch { this.log('group_video.queue_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'}); } }
-          if (!incoming.length) { if (fresh.some((item) => item.sender === 'outgoing') && mark.pending?.phase === 'superseded') { mark.pending.phase = 'handled-by-user'; this.persist(); this.log('reply.handled_by_user', { recipientId: contact.id }); } await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue; }
+          if (!incoming.length) { if (fresh.some((item) => item.sender === 'outgoing') && mark.pending?.phase === 'superseded') { mark.pending.phase = 'handled-by-user'; this.persist(); this.log('reply.handled_by_user', { recipientId: contact.id }); } if (fresh.some((item) => item.sender === 'outgoing') && mark.completenessWait) { mark.completenessWait = null; this.clearCompletenessWake(contact.id); this.persist(); this.log('completeness.cleared_manual_reply', { recipientId: contact.id }); } await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue; }
           this.groupVideos?.interrupt();
           if (incoming.some((item) => item.eligibleForReply !== true&&!restoredIds.has(item.id)&&!qualifiedIds.has(item.id))) { mark.pending = { phase: 'unqualified', incoming: incoming.map((item) => ({ id: item.id, text: item.text })), at: new Date().toISOString() }; throw new Error('新消息尚未取得可靠的新到达资格，联系人已暂停。'); }
           const lastIncoming = messages.findLastIndex((item) => incoming.some((freshItem) => freshItem.id === item.id));
-          if (messages.slice(lastIncoming + 1).some((item) => item.sender === 'outgoing')) { this.log('message.handled_by_user', { recipientId: contact.id, messageIds: incoming.map((item) => item.id) }); mark.pending = { phase: 'handled-by-user', incoming: incoming.map((item) => ({ id: item.id, text: item.text })), at: new Date().toISOString() }; this.persist(); continue; }
+          if (messages.slice(lastIncoming + 1).some((item) => item.sender === 'outgoing')) { this.log('message.handled_by_user', { recipientId: contact.id, messageIds: incoming.map((item) => item.id) }); if (mark.completenessWait) { mark.completenessWait = null; this.clearCompletenessWake(contact.id); this.log('completeness.cleared_manual_reply', { recipientId: contact.id }); } mark.pending = { phase: 'handled-by-user', incoming: incoming.map((item) => ({ id: item.id, text: item.text })), at: new Date().toISOString() }; this.persist(); continue; }
           const date = dayKey();
           const evidence=recoveryEvidence(contact,incoming,messages,restoreEvidence,load(this.stopFile,null));const pendingIncoming=structuredClone(incoming);
           const mediaObservations=[];
@@ -2222,6 +2334,55 @@ export class ChatService {
           if (referenced.some(message => !replyContext.some(item => item.id === message.id))) {
             const chosen = new Map([...replyContext.slice(-11), ...referenced].map(message => [message.id, message]));
             replyContext = [...chosen.values()].sort((left, right) => messages.findIndex(message => message.id === left.id) - messages.findIndex(message => message.id === right.id));
+          }
+          // 2026-12-16：回复前先做「消息完整性」语义判断。抖音好友常把一句话拆成多条连续发送；
+          // 模型判断还没说完就先等，等待期间对方没再发新消息，到 1 分钟按已收到的内容回复。
+          // 任何异常（无通道/超时/格式不对）都由 assessMessageCompleteness 按「完整」降级，不阻断回复。
+          this.clearCompletenessWake(contact.id);
+          let completenessHold = mark.completenessWait && Array.isArray(mark.completenessWait.ids) && mark.completenessWait.ids.length ? mark.completenessWait : null;
+          // 等待期间对方又发了新消息：把这组消息并在一起重新判断并重新计时；否则等到超时。
+          let completenessHoldExpired = false;
+          if (completenessHold) {
+            const holdState = completenessWaitState({ hold: completenessHold, now: Date.now() });
+            if (holdState.active) {
+              const heldIds = new Set(completenessHold.ids);
+              const hasNewIncoming = incoming.some(item => !heldIds.has(item.id));
+              if (!hasNewIncoming) {
+                const deadline = Date.parse(completenessHold.deadlineAt || '');
+                this.scheduleCompletenessWake(contact.id, completenessHold.deadlineAt, deadline);
+                this.log('completeness.still_waiting', { recipientId: contact.id, deadlineAt: completenessHold.deadlineAt });
+                await this.processAutoBacklog(contact, mark, snapshot, messages, signal);
+                continue;
+              }
+              this.log('completeness.new_message', { recipientId: contact.id, newIds: incoming.filter(item => !heldIds.has(item.id)).map(item => item.id) });
+              mark.completenessWait = null;
+              this.persist();
+              completenessHold = null;
+            } else {
+              mark.completenessWait = null;
+              this.persist();
+              this.log('completeness.hold_expired', { recipientId: contact.id, waitedMs: holdState.waitMs || null, resumed: completenessResumed, message: '等待期内对方没有新消息，按已收到的内容回复。' });
+              completenessHold = null;
+              completenessHoldExpired = true;
+            }
+          }
+          if (completenessHoldExpired) {
+            this.log('completeness.reply_after_wait', { recipientId: contact.id, pendingIds: replyPendingIncoming.map(item => item.id) });
+          } else if (!completenessHold && typeof this.agent?.assessMessageCompleteness === 'function' && replyPendingIncoming.length) {
+            const pendingIds = replyPendingIncoming.map(item => item.id);
+            const completeness = await this.agent.assessMessageCompleteness({ messages: replyContext, pendingIds, conversation: { displayName: contact.name, isGroup: contact.isGroup === true }, signal });
+            signal.throwIfAborted();
+            this.log('completeness.decision', { recipientId: contact.id, pendingIds, incomplete: completeness.incomplete === true, confidence: completeness.confidence ?? null, degraded: completeness.degraded === true, ...(completeness.reason ? { reason: completeness.reason } : {}) });
+            if (completeness.incomplete === true) {
+              const deadlineAt = new Date(Date.now() + COMPLETENESS_WAIT_MS).toISOString();
+              mark.completenessWait = { ids: pendingIds, at: new Date().toISOString(), deadlineAt, waitMs: COMPLETENESS_WAIT_MS };
+              this.refreshReplyQualificationsForHold(contact, messages, pendingIds);
+              this.persist();
+              this.log('completeness.waiting', { recipientId: contact.id, deadlineAt, pendingIds, lastIncomingId: pendingIds.at(-1) || null, reason: completeness.reason || null });
+              this.scheduleCompletenessWake(contact.id, deadlineAt, Date.parse(deadlineAt));
+              await this.processAutoBacklog(contact, mark, snapshot, messages, signal);
+              continue;
+            }
           }
           const mediaMessages = [...incoming.filter(item=>item.media && !isMetadataMessage(item)), ...referenced];
           // 2026-11-21：对方引用/回复了历史视频时，先在会话里定位原始那条，再读它的画面。
@@ -2268,12 +2429,12 @@ export class ChatService {
               mediaObservations.push({messageId:item.id,media:{type:item.media.type},frames:[],understandingScope:'message-not-observed-budget',note:'同批附件较多，本条没有画面；不要描述或猜测它的内容，也不要强调自己没看到，可自然请对方指出要讨论的那一条。'}); continue;
             }
             let observed;
-            try { observed=this.groupVideos?.previousObservation(contact,item) || await this.observeMessage(contact.id,item.id,{signal,deep:asksAboutMedia(item.text)}); }
+            try { observed=this.groupVideos?.previousObservation(contact,item) || await this.observeMessage(contact.id,item.id,{signal,deep:sharedViewRequested(incoming,item)}); }
             catch(error) {
               signal.throwIfAborted();
               if (item.media.type === 'shared-work') {
                 this.log('message.media_skipped',{recipientId:contact.id,messageIds:[item.id],mediaType:'shared-work',videoId:item.media.videoId||null,message:'分享卡片没有可核对的画面或链接，跳过本次媒体观察，继续回复。'});
-                observed = { messageId: item.id, media: { type: 'shared-work', title: item.media.title, author: item.media.author }, frames: [], understandingScope: 'card-metadata-only', note: '分享作品这轮只拿到封面和标题，没有视频画面；就着封面或标题自然聊，不要描述视频内容，也不要说自己没看到或没看清。' };
+                observed = { messageId: item.id, media: { type: 'shared-work', ...(item.media.shareKind ? { shareKind: item.media.shareKind } : {}), title: item.media.title, author: item.media.author, ...(item.media.commentText ? { commentText: item.media.commentText } : {}), ...(item.media.commentAuthor ? { commentAuthor: item.media.commentAuthor } : {}) }, frames: [], understandingScope: 'card-metadata-only', note: '分享作品这轮只拿到封面和标题，没有视频画面；就着封面或标题自然聊，不要描述视频内容，也不要说自己没看到或没看清。' };
               } else if (item.media.type === 'emoji' || item.media.type === 'image') {
                 this.log('message.media_skipped',{recipientId:contact.id,messageIds:[item.id],mediaType:item.media.type,message:'表情或图片没有取得稳定画面，按未知附件继续回复，不编造画面内容。'});
                 observed = { messageId: item.id, media: { type: item.media.type, label: item.media.label ?? null }, frames: [], understandingScope: 'message-not-observed', note: '这条表情或图片没取到画面，只知道对方发了一个附件；不要描述或猜测图案、文字，也不要强调自己没看到，可以自然接话或轻轻问一句。' };
@@ -2299,9 +2460,11 @@ export class ChatService {
           let safety = null;
           try { safety = await this.safety.evaluate({ contact, messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, purpose: 'reply', signal }); } catch (error) { signal.throwIfAborted(); this.log('safety.unavailable', { recipientId: contact.id, message: redact(String(error?.message || error), [this.config?.apiKey]).slice(0, 160) }); }
           const safetyReject = safety?.action === 'reject';
+          // Wiki 注入：默认开关关闭；开启后 shadowOnly=true 只写影子不进 prompt。任何失败都吞掉，不阻断回复。
+          const wikiContext = safetyReject ? '' : await wikiInjectionFor({ stateDir: this.stateDir, query: wikiQueryFromMessages(replyPendingIncoming, 4), source: 'chat-reply', log: (event, payload) => this.log(event, payload) }).catch(() => '');
           const reply = safetyReject
             ? { text: rejectionText(this.safety.policy()), usage: null, safetyRejected: true }
-            : await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', recipientId: contact.id, signal }); signal.throwIfAborted();
+            : await this.agent.reply({ messages: replyContext, pendingIds: replyPendingIncoming.map(item => item.id), mediaObservations, outputCatalog, emojiCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, trends: this.currentTrends(), styleNote: this.currentStyleNote(), memoryContext: this.memoryContextFor(contact.id, replyContext), watchRecall: this.watchRecallFor(replyContext), memeContext: this.memeContextFor(incoming), ownShareNotes: this.ownShareNotesFor(contact.id, replyContext), wikiContext, safetyNote: safety?.action === 'redirect' ? REDIRECT_NOTE : '', recipientId: contact.id, signal }); signal.throwIfAborted();
           const tModelEnd = Date.now();
           // 认不出具体专名时模型会要求临时查一次；把查了什么、有没有查到留成可核对记录。
           if (this.agent.lastWebLookup) this.log('reply.web_lookup', { recipientId: contact.id, ...this.agent.lastWebLookup });
@@ -2436,12 +2599,7 @@ export class ChatService {
           this.persist(); if (!signal.aborted) this.log('contact.paused', { recipientId: contact.id, message: mark.reason });
         }
       }
-      try { await this.refreshTrends(signal); } catch (error) { this.log('trends.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
-      try { await this.runStyleLearning(signal); } catch (error) { this.log('style.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
-      try { await this.runProactiveChat(signal); } catch (error) { this.log('proactive.failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
-      // 22 点后对当天的问候覆盖做一次结算；放在问候之后，看到的是本轮的真实结果。
-      try { this.runGreetAuditIfDue(); } catch (error) { this.log('proactive.audit_failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
-      try { await this.runMemoryBackfill(signal); } catch (error) { this.log('memory.backfill_failed', { message: redact(error?.message || String(error), [this.config?.apiKey]).slice(0, 300) }); }
+      } finally { await this.runPollHousekeeping(signal); }
     } finally { this.busy = false; if (!this.running) this.release(); else { if (this.pollRequested) this.requestPoll();this.startGroupVideos(); } }
   }
   // 关闭顺序：先停轮询、abort 当前轮，再等它退场，最后依次收 drain、通知、浏览器、观察器。

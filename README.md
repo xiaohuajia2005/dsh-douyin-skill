@@ -4,7 +4,7 @@
 
 它在本机 Microsoft Edge 里真实操作抖音网页版，把「看视频」和「回私信」拆成两条互不阻塞的常驻服务，中间用**人格卡 + 长期记忆 + 梗库 + 平台证据**四层约束模型输出。设计目标不是「回得快」，而是**回得像这个人，并且不会编造自己没做过的事**。
 
-> v1.4.62 ｜ 926 项单元测试 ｜ MIT ｜ 第三方适配，非 DeepSeek 官方发行版
+> v1.4.63 ｜ 926 项单元测试 ｜ MIT ｜ 第三方适配，非 DeepSeek 官方发行版
 
 ---
 
@@ -121,13 +121,13 @@ npm test
 **插件版（推荐）**——DSH Desktop 打开「应用 → 桌面插件」，填写包名：
 
 ```
-dsh-douyin-browser-local@1.4.62
+dsh-douyin-browser-local@1.4.63
 ```
 
 装完**完全退出并重新打开**同一份 DSH。Web profile 也可用命令行：
 
 ```powershell
-dsh plugin --profile web add dsh-douyin-browser-local@1.4.62
+dsh plugin --profile web add dsh-douyin-browser-local@1.4.63
 ```
 
 **源码版**——先克隆，再在仓库根目录安装：

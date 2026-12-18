@@ -13,7 +13,8 @@ export function chatMessageSummary(message) {
   const media = message.media;
   return { messageId: message.id, text: bounded(message.text, 6000),
     ...(message.reference ? { reference: { text: bounded(message.reference.text, 1200), scope: 'visible-quoted-message', contentStatus: 'preview-only' } } : {}),
-    ...(media ? { media: { type: bounded(media.type, 40), label: bounded(media.label, 200), title: bounded(media.title, 1000), author: bounded(media.author, 120),
+    ...(media ? { media: { type: bounded(media.type, 40), ...(media.shareKind ? { shareKind: bounded(media.shareKind, 20) } : {}), label: bounded(media.label, 200), title: bounded(media.title, 1000), author: bounded(media.author, 120),
+      ...(media.commentText || media.commentAuthor ? { comment: { ...(media.commentAuthor ? { author: bounded(media.commentAuthor, 120) } : {}), ...(media.commentText ? { text: bounded(media.commentText, 500) } : {}) } } : {}),
       domain: bounded(media.domain, 253), durationSeconds: Number.isFinite(media.durationSeconds) ? media.durationSeconds : undefined,
       animatedHint: media.animatedHint === true, isPhotoGallery: media.isPhotoGallery === true,
       understandingScope: bounded(media.understandingScope, 100), contentStatus: bounded(media.contentStatus, 40), summary: bounded(media.summary, 500) } } : {}) };

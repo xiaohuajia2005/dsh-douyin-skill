@@ -472,10 +472,14 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
     const textNode = ownNode('[class*="MessageItemTextcontainer"],[data-e2e="message-text"]');
     const emoji = ownNode('[class*="MessageItemEmojiemojiBox"],[data-e2e="message-emoji"],[data-e2e="message-sticker"],[class*="MessageItemSticker"]');
     const share = ownNode('[class*="MessageItemShareAwemecontainer"],[data-e2e="shared-video-card"]');
-    const image = !emoji && !share ? ownNode('[class*="MessageItemImagecontainer"],[class*="MessageItemImageimageBox"],[class*="MessageItemImageImageBox"],[data-e2e="message-image"]') : null;
-    const voice = !emoji && !share && !image ? ownNode('[class*="MessageItemAudio"],[class*="MessageItemVoice"],[data-e2e="message-voice"],[data-e2e="message-audio"]') : null;
+    // 2026-12-18：抖音「分享 @某人 的评论」卡片（MessageItemCommentShare*）不是普通视频分享卡片，
+    // 之前落到 unsupported → unknown，模型只看到「未识别的消息附件」，连评论原文和来源视频标题都读不到。
+    // 这里单独识别：评论文本/评论人/来源视频标题从 DOM 与消息 _parsedContent 读取，来源视频 ID 取 itemId。
+    const commentShare = !share ? ownNode('[class*="MessageItemCommentSharecontainer"]') : null;
+    const image = !emoji && !share && !commentShare ? ownNode('[class*="MessageItemImagecontainer"],[class*="MessageItemImageimageBox"],[class*="MessageItemImageImageBox"],[data-e2e="message-image"]') : null;
+    const voice = !emoji && !share && !commentShare && !image ? ownNode('[class*="MessageItemAudio"],[class*="MessageItemVoice"],[data-e2e="message-voice"],[data-e2e="message-audio"]') : null;
     const inlineEmoji = textNode ? [...textNode.querySelectorAll('[class*="TextMessageTextemoji"] img,[data-e2e="inline-emoji"] img,img[data-e2e="inline-emoji"]')] : [];
-    let kind = emoji ? 'emoji' : share ? 'video' : image ? 'image' : voice ? 'voice' : textNode || reference ? 'text' : 'unsupported';
+    let kind = emoji ? 'emoji' : share || commentShare ? 'video' : image ? 'image' : voice ? 'voice' : textNode || reference ? 'text' : 'unsupported';
     let text = textNode ? readableText(textNode, true).slice(0, 8000) : '';
     let media = null;
     if (inlineEmoji.length && inlineEmoji.some(item => !clean(item.getAttribute('title') || item.getAttribute('alt') || item.getAttribute('aria-label')))) {
@@ -519,6 +523,40 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
       media = { type: 'shared-work', videoId, url, title, author, isPhotoGallery: Boolean(share.querySelector('.MessageItemShareAwemephotosTag')),
         images: cover ? [{ src: cover.currentSrc || cover.getAttribute('src') || '', label: clean(cover.getAttribute('alt')) || null }] : [],
         requiresVisual: true, understandingScope: 'card-cover-and-dom-metadata', publicUrlSource: url ? publicUrlSource : null, identityConflict: cardIdentityConflict, canResolveByOpeningCard: !cardIdentityConflict };
+    }
+    if (commentShare) {
+      // 解析消息对象上的只读数据（与分享卡片相同的固定路径），取来源视频 itemId 与评论原文；
+      // DOM 文本作为兜底，两者都限制长度，不把签名/封面地址等资源字段交给模型。
+      const parsedDescriptor = modelBound ? Object.getOwnPropertyDescriptor(model, '_parsedContent') : null;
+      const parsedObject = parsedDescriptor && Object.hasOwn(parsedDescriptor, 'value') && parsedDescriptor.value && typeof parsedDescriptor.value === 'object' && !Array.isArray(parsedDescriptor.value) ? parsedDescriptor.value : null;
+      const itemDescriptor = parsedObject ? Object.getOwnPropertyDescriptor(parsedObject, 'itemId') : null;
+      const nativeItemId = itemDescriptor && Object.hasOwn(itemDescriptor, 'value') && typeof itemDescriptor.value === 'string' && /^\d{1,64}$/.test(itemDescriptor.value) ? itemDescriptor.value : null;
+      const invalidNative = Boolean(parsedDescriptor && !parsedObject || itemDescriptor && !nativeItemId);
+      const stableServerId = modelBound ? dataField(model, 'serverId') : null;
+      const stableMessage = box.getAttribute('data-message-id') || box.getAttribute('data-msg-id') || node.getAttribute('data-message-id') || (typeof stableServerId === 'string' && /^[1-9]\d{0,63}$/.test(stableServerId) ? stableServerId : null);
+      const trustedNativeId = typeof stableMessage === 'string' && stableMessage.length > 0 && stableMessage.length <= 500 && stableMessage.trim() === stableMessage && !/[\u0000-\u001f\u007f]/.test(stableMessage) ? nativeItemId : null;
+      const commentShareCount = node.querySelectorAll('[class*="MessageItemCommentSharecontainer"]').length;
+      const cardIdentityConflict = invalidNative || commentShareCount !== 1;
+      const videoId = cardIdentityConflict ? null : trustedNativeId;
+      const url = videoId ? 'https://www.douyin.com/video/' + videoId : null;
+      const parsedText = key => {
+        if (!parsedObject) return null;
+        const descriptor = Object.getOwnPropertyDescriptor(parsedObject, key);
+        if (!descriptor || !Object.hasOwn(descriptor, 'value') || typeof descriptor.value !== 'string') return null;
+        return clean(descriptor.value) || null;
+      };
+      const domText = selector => clean(commentShare.querySelector(selector)?.textContent) || null;
+      const commentAuthor = (parsedText('comment_user_name') || domText('[class*="MessageItemCommentSharetitleName"]'))?.slice(0, 120) || null;
+      const commentText = (parsedText('comment') || domText('[class*="MessageItemCommentSharecommentText"]'))?.slice(0, 500) || null;
+      const title = (parsedText('aweme_title') || domText('[class*="MessageItemCommentShareawemeTitle"]'))?.slice(0, 1000) || null;
+      const rawCommentId = parsedText('comment_id');
+      const commentId = rawCommentId && /^\d{1,64}$/.test(rawCommentId) ? rawCommentId : null;
+      const cover = commentShare.querySelector('[class*="MessageItemCommentShareawemeCover"]');
+      media = { type: 'shared-work', shareKind: 'comment', videoId, url, title, author: null,
+        commentAuthor, commentText, ...(commentId ? { commentId } : {}), isPhotoGallery: false,
+        images: cover ? [{ src: cover.currentSrc || cover.getAttribute('src') || '', label: clean(cover.getAttribute('alt')) || null }] : [],
+        requiresVisual: true, understandingScope: 'comment-share-card-cover-and-metadata', publicUrlSource: url ? 'rendered-comment-share-item-id' : null,
+        identityConflict: cardIdentityConflict, canResolveByOpeningCard: !cardIdentityConflict };
     }
     if (image) {
       const images = [...image.querySelectorAll('img')].map(item => ({ src: item.currentSrc || item.getAttribute('src') || '', label: clean(item.getAttribute('alt') || item.getAttribute('aria-label')) || null }));
@@ -1173,7 +1211,7 @@ export class ChatBrowser {
     while(this.mediaResources.size>128)this.mediaResources.delete(this.mediaResources.keys().next().value);
     const identified = this.identities.identify(recipientId, rows);
     return identified.map(row => row.media?.type === 'shared-work' ? { ...row, media: { ...row.media,
-      safeOpenSelector: `[data-deepseek-message-id="${row.id}"] .MessageItemShareAwemecontainer` } } : row);
+      safeOpenSelector: `[data-deepseek-message-id="${row.id}"] ${row.media.shareKind === 'comment' ? '.MessageItemCommentSharecontainer' : '.MessageItemShareAwemecontainer'}` } } : row);
   }
   async markMessages(page, messages) {
     const marked = await page.evaluate(mapping => {
@@ -1408,7 +1446,7 @@ export class ChatBrowser {
       if (message.media.type === 'image' && message.media.imageReady !== true) throw new Error('这条图片仍在加载或未提供实际图像，未把占位符当作图片。');
       const animatedFrame = message.media.animatedHint === true || forceAnimated === true;
       await this.markMessages(page, messages);
-      const visualSelector = message.media.inline ? '[class*="MessageItemTextcontainer"],[data-e2e="message-text"]' : '.MessageItemEmojiemojiBox,.MessageItemShareAwemecontainer,[class*="MessageItemImagecontainer"],[class*="MessageItemImageimageBox"],[class*="MessageItemImageImageBox"],[data-e2e="message-image"],[data-e2e="message-emoji"],[data-e2e="message-sticker"],[class*="MessageItemSticker"],[data-e2e="shared-video-card"]';
+      const visualSelector = message.media.inline ? '[class*="MessageItemTextcontainer"],[data-e2e="message-text"]' : '.MessageItemEmojiemojiBox,.MessageItemShareAwemecontainer,.MessageItemCommentSharecontainer,[class*="MessageItemImagecontainer"],[class*="MessageItemImageimageBox"],[class*="MessageItemImageImageBox"],[data-e2e="message-image"],[data-e2e="message-emoji"],[data-e2e="message-sticker"],[class*="MessageItemSticker"],[data-e2e="shared-video-card"]';
       const quoteSelector = '[data-e2e="message-quote"],[data-e2e="message-reply-preview"],[class*="MessageItemReply"],[class*="MessageItemQuote"],[class*="QuoteMessage"],[class*="splitRefer"]';
       const frame = page.locator(`[data-e2e="im-dialog"] [data-deepseek-message-id="${messageId}"]`).locator(`:is(${visualSelector}):not(:is(${quoteSelector}) *)`);
       if (await frame.count() !== 1) throw new Error('没有唯一的指定消息画面。');

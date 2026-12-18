@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readPageState } from '../core.mjs';
-import { AutonomousWatch, isLivePreview } from '../autonomous-watch.mjs';
+import { AutonomousWatch, isLivePreview, isAbnormalVideo } from '../autonomous-watch.mjs';
 
 // inspectSwitchInput 是 switchVideo 的页面内函数。直接提取真实源码执行，
 // 既不用为它增加生产 API，也避免在测试里复制一份可能漂移的实现。
@@ -104,7 +104,7 @@ const liveState = (source = 'active-feed-live-card') => ({
   pageKind: 'live-preview',
   livePreview: { recognized: true, source, scope: 'recommend-feed', roomId: source === 'active-feed-live-link' ? '12345' : null },
 });
-const videoState = { pageKind: 'video', video: { id: '7400000000000000001', readyState: 4, paused: false }, livePreview: null };
+const videoState = { pageKind: 'video', video: { id: '7400000000000000001', readyState: 4, paused: false, duration: 30, time: 0 }, livePreview: null };
 
 test('L1 有房间链接的直播预览保持原有识别与身份语义', () => withDom(feedFixture({ roomIds: ['12345'] }), () => {
   const state = readPageState();
@@ -198,6 +198,22 @@ test('L9 匿名直播确认切到普通作品后返回就绪状态并记录一�
   assert.equal(result.changed, true);
   assert.equal(result.state.video.id, '7400000000000000001');
   assert.deepEqual(events, [{ type: 'watch.live_skip', attempt: 1, changed: true }]);
+});
+
+test('L9b 有 video.id 但 duration=null 的异常直播/视频按可跳过处理，不送入人格证据', async () => {
+  const abnormalState = { pageKind: 'video', livePreview: null, video: { id: '7400000000000000002', readyState: 4, paused: false, duration: null, time: 0 } };
+  assert.equal(isAbnormalVideo(abnormalState), true);
+  assert.equal(isAbnormalVideo(videoState), false);
+  const events = [];
+  const watcher = {
+    async execute(name) { assert.equal(name, 'douyin_next'); return { changed: true, state: videoState }; },
+    executeSwitch: AutonomousWatch.prototype.executeSwitch,
+    onEvent(event) { events.push(event); },
+  };
+  const result = await AutonomousWatch.prototype.skipLivePreviews.call(watcher, abnormalState);
+  assert.equal(result.changed, true);
+  assert.equal(result.state.video.id, '7400000000000000001');
+  assert.deepEqual(events, [{ type: 'watch.abnormal_skip', attempt: 1, changed: true }]);
 });
 
 // 实战故障：直播卡上 wheel 被换片核对层按“只认普通视频容器”拦掉，同时可见的

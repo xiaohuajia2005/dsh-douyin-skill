@@ -3,7 +3,7 @@ import path from 'node:path';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { BrowserController, readPageState } from './core.mjs?v=34';
-import { ChatBrowser } from './chat-browser.mjs?v=25';
+import { ChatBrowser } from './chat-browser.mjs?v=26';
 import { hasStableConversationIdentity, isStoredContactAuthorized, matchesAuthorizedContact } from './contact-authorization.mjs';
 import { OutboundCoordinator } from './outbound-send.mjs';
 import { VideoLimits } from './video-limits.mjs';

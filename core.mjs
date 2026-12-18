@@ -547,7 +547,7 @@ export class BrowserController {
     return this.personaMemory;
   }
   getChatService() {
-    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=25'),import('./chat-service.mjs?v=43'),import('./usage-ledger.mjs?v=2')])
+    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=26'),import('./chat-service.mjs?v=46'),import('./usage-ledger.mjs?v=2')])
       .then(([{ChatBrowser},{ChatService},{UsageLedger}])=>{const stateDir=this.limits().stateDir,source=this.source==='dsh'?'dsh':'api';const service=new ChatService({stateDir,browser:new ChatBrowser({source:source==='dsh'?'dsh-chat':'api-chat'}),onPrepared:options=>this.releaseIdlePreparePage(options),observeSharedWork:input=>this.observeSharedWork(input),videoLimits:this.limits()});service.agent.personaMemory=this.getPersonaMemory();service.agent.getMemoryStore=()=>this.store();service.agent.usageLedger=new UsageLedger({stateDir});service.agent.source=source;return service;})
       .catch(error=>{this.chatPromise=null;throw error;});
     return this.chatPromise;
@@ -731,6 +731,23 @@ export class BrowserController {
     });
     this.queue=operation;return operation;
   }
+  async dismissPrivateChatOverlay(signal) {
+    // 2026-12-17：抖音会让已登录的作品页自动恢复出 im-dialog 私信浮层。作品页上的
+    // 私信浮层不是登录/验证，却会把 readPageState 的 privateChatVisible 置真，
+    // 导致自主观看被判 needs_user 停整场。这里只点作品页浮层的关闭按钮（不点会话、
+    // 不读消息、不动 api-chat 聊天页），关不掉就返回 false 交给上层照旧拦截。
+    if (!this.page || this.page.isClosed()) return false;
+    const read = () => this.page.evaluate(readPageState).catch(() => null);
+    const before = await read();
+    if (!before?.privateChatVisible) return false;
+    if (before.loginRequired || before.verificationRequired || before.unsupportedPage) return false;
+    const close = this.page.locator('[data-e2e="im-dialog"] [class*="closeImPage"]').first();
+    if (!(await close.count().catch(() => 0))) return false;
+    await close.click({ timeout: 2000 }).catch(() => {});
+    await this.page.locator('[data-e2e="im-dialog"]').first().waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+    const after = await read();
+    return Boolean(after && !after.privateChatVisible);
+  }
   execute(name, args = {}, { signal, humanAuthorized = false, autonomousRunId, expectedVideoId, sharedCaptureMode } = {}) {
     const definition = TOOL_DEFINITIONS.find(tool=>tool.name===name);
     if (!definition) return Promise.reject(new Error('不支持的抖音工具。'));
@@ -857,6 +874,8 @@ export class BrowserController {
           if (mode.state().silent) {
             await mode.applyBrowser(this.browser, { minimize: true });
           }
+          await this.dismissPrivateChatOverlay(signal);
+          aborted(signal);
         }
         await this.checkVideoLimits(name);
         if(this.limitsEnabled && !this.limits().state().allowed) await this.pauseForLimits();

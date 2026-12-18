@@ -46,7 +46,12 @@ export function readShareProgress(value) {
   return Object.fromEntries([...keys.map(key=>[key,value[key]]),['status',value.status]]);
 }
 export const isLivePreview = state => state?.pageKind === 'live-preview' && state.livePreview?.recognized === true && state.livePreview.scope === 'recommend-feed' && (state.livePreview.source === 'active-feed-live-link' && /^\d{4,30}$/.test(state.livePreview.roomId || '') || state.livePreview.source === 'active-feed-live-card' && state.livePreview.roomId === null);
-const readyVideo = state => !isLivePreview(state) && /^\d{10,30}$/.test(state?.video?.id || '') && state.video.readyState >= 2;
+// 2026-12-16：部分直播/异常流有 video.id，但 duration=null（或 <=0）。
+// 它们不会落进 live-preview 分支，会被当成普通作品送去观察，
+// 随后 PersonaMemory 以 PERSONA_EVIDENCE 拒绝，整场观看直接 failed。
+// 这类没有可核对时长的「作品」和直播预览一样跳过，不采样、不送模型。
+export const isAbnormalVideo = state => state?.pageKind === 'video' && /^\d{10,30}$/.test(state?.video?.id || '') && !(Number.isFinite(state?.video?.duration) && state.video.duration > 0);
+const readyVideo = state => !isLivePreview(state) && !isAbnormalVideo(state) && /^\d{10,30}$/.test(state?.video?.id || '') && state.video.readyState >= 2;
 
 function switchFailureDiagnostic({ name, output, error, source, runId, now, startedAt, expectedVideoId, stage }) {
   const hash = value => typeof value === 'string' && value.length > 0 && value.length <= 128 ? createHash('sha256').update(value).digest('hex') : null;
@@ -320,19 +325,21 @@ export class AutonomousWatch {
     // 直播间不是作品，跳过它不消耗任何模型请求，所以这里可以大方放行；
     // 只有推荐流连续吐直播（页面本身回不来）才重开推荐页，而不是停播。
     let liveSeen = 0;
-    while (isLivePreview(current?.state || current)) {
+    const skippable = state => isLivePreview(state) ? 'live' : isAbnormalVideo(state) ? 'abnormal' : null;
+    while (skippable(current?.state || current)) {
+      const kind = skippable(current?.state || current);
       if (++liveSeen > WATCH_LIMITS.maxLiveSkips) {
-        if (reopenBudget <= 0) throw recoverable('推荐流连续只返回直播预览，暂时取不到可观看作品。', 'live-preview-loop');
-        this.onEvent({ type: 'watch.live_skip_overflow', seen: liveSeen, message: '连续多张直播预览，重新打开推荐流继续。' });
+        if (reopenBudget <= 0) throw recoverable('推荐流连续只返回直播预览或无法播放的视频，暂时取不到可观看作品。', 'live-preview-loop');
+        this.onEvent({ type: 'watch.live_skip_overflow', seen: liveSeen, message: '连续多张直播预览或异常视频，重新打开推荐流继续。' });
         current = await this.execute('douyin_open');
         liveSeen = 0; reopenBudget--;
         continue;
       }
       current = await this.executeSwitch('douyin_next');
-      if (current?.changed !== true) throw recoverable('直播预览换片未确认，重试下一条。', 'live-switch-not-confirmed');
+      if (current?.changed !== true) throw recoverable(kind === 'live' ? '直播预览换片未确认，重试下一条。' : '异常视频换片未确认，重试下一条。', kind === 'live' ? 'live-switch-not-confirmed' : 'abnormal-switch-not-confirmed');
       const next = current.state || current;
-      if (!isLivePreview(next) && !readyVideo(next)) throw recoverable('跳过直播后没有读到就绪的真实作品。', 'live-switch-not-ready');
-      this.onEvent({ type: 'watch.live_skip', attempt: liveSeen, changed: true });
+      if (!skippable(next) && !readyVideo(next)) throw recoverable('跳过直播或异常视频后没有读到就绪的真实作品。', 'live-switch-not-ready');
+      this.onEvent({ type: kind === 'live' ? 'watch.live_skip' : 'watch.abnormal_skip', attempt: liveSeen, changed: true });
     }
     return current;
   }
@@ -340,7 +347,7 @@ export class AutonomousWatch {
     // 只看当前页面能不能继续，不做任何决策相关的事。
     let current = await this.execute('douyin_status');
     const state = current.state || current;
-    if (isLivePreview(state)) return this.skipLivePreviews(current);
+    if (isLivePreview(state) || isAbnormalVideo(state)) return this.skipLivePreviews(current);
     if (!state.video?.id) return this.execute('douyin_open');
     if (state.video.paused !== false) return this.execute('douyin_play');
     return current;
@@ -384,12 +391,12 @@ export class AutonomousWatch {
         const options=this.optionsService.state().policy;
         current = await this.skipLivePreviews(current);
         if ((current.state || current).video?.paused !== false) current = await this.execute('douyin_play');
-        if (isLivePreview(current.state || current)) continue;
+        if (isLivePreview(current.state || current) || isAbnormalVideo(current.state || current)) continue;
         const sampleStartedAt = this.now();
         this.phase='observing';this.save({phase:this.phase,pendingRequests:0});
         let observation = await this.execute('douyin_observe', { seconds: WATCH_LIMITS.sampleSeconds });
         const observedAt = this.now(), observedState = observation.state || observation;
-        if (isLivePreview(observedState)) { current = observation; continue; }
+        if (isLivePreview(observedState) || isAbnormalVideo(observedState)) { current = observation; continue; }
         watchDecisionMessages(observation);
         const title = String(observedState.video?.title || '');
         if (options.exclude.some(word => title.toLocaleLowerCase().includes(word.toLocaleLowerCase()))) {
@@ -398,11 +405,24 @@ export class AutonomousWatch {
           if (current?.changed !== true) throw recoverable('命中排除词后换片未确认。', 'exclude-switch-not-confirmed');
           continue;
         }
-        const evidenceId = observation.personaEvidenceId || observation.state?.personaEvidenceId || this.personaMemory.recordObservation(observation, { source: this.source, kind: 'visual' }).evidenceId;
+        let evidenceId = observation.personaEvidenceId || observation.state?.personaEvidenceId;
+        if (!evidenceId) {
+          try { evidenceId = this.personaMemory.recordObservation(observation, { source: this.source, kind: 'visual' }).evidenceId; }
+          catch (error) {
+            if (error?.code === 'PERSONA_EVIDENCE' || error?.code === 'PERSONA_ARGUMENT') throw recoverable('这条作品没有可用于人格学习的真实播放状态（可能是直播或页面异常），跳过这一条。', 'persona-evidence-unusable');
+            throw error;
+          }
+        }
         let viewing = observation.viewing;
         if (viewing) {
           if (viewing.evidenceId !== evidenceId || viewing.videoId !== observedState.video.id || typeof viewing.sampleId !== 'string' || typeof viewing.accepted !== 'boolean') throw recoverable('本次观看回执与作品观察不一致，没有写入兴趣。', 'viewing-receipt-mismatch');
-        } else viewing = this.viewing(evidenceId, current, observation, sampleStartedAt, `watch:${this.runId}:observe:${randomUUID()}`);
+        } else {
+          try { viewing = this.viewing(evidenceId, current, observation, sampleStartedAt, `watch:${this.runId}:observe:${randomUUID()}`); }
+          catch (error) {
+            if (error?.code === 'PERSONA_EVIDENCE' || error?.code === 'PERSONA_ARGUMENT') throw recoverable('这条作品的观看样本无法核对，跳过这一条。', 'persona-viewing-unusable');
+            throw error;
+          }
+        }
         observation = { ...observation, ...(viewing ? { viewing } : {}) };
         const shareContext = this.shareContext(observedState.video.id), commentContext = this.commentContext();
         const processedRecipients = Array.isArray(shareContext.processedRecipients) ? shareContext.processedRecipients.filter(item => item && ['confirmed', 'not-sent', 'resolved-confirmed', 'resolved-not-sent'].includes(item.status) && shareContext.recipients?.some(recipient => recipient.id === item.recipientId)).map(({ recipientId, status }) => ({ recipientId, status })) : [];

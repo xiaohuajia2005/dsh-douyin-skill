@@ -116,3 +116,26 @@ export function buildGreetMessages(messages, { now, maxAgeHours = GREET_CONTEXT_
 export function isPlatformNotice(text) {
   return /我们已互相关注|已互相关注|可以开始聊天了/.test(String(text ?? ''));
 }
+
+// 2026-12-16：主动问候改成滚动 24 小时窗口（按真实发送时间戳，不按自然日计数）。
+// 1) 上次主动问候距现在未满 24 小时 → 不再问候（好友没回复时自然也就 24 小时内不重复）；
+// 2) 最后一条是本人发出、好友还没回复且未满 24 小时 → 不重复出击。
+// 好友回复后由正常回复链路及时答复，这层只负责「主动问候」的间隔。
+export const PROACTIVE_GREET_INTERVAL_HOURS = 24;
+
+export function proactiveIntervalGate({ lastSentAt, lastSender, lastMessageAt, now, intervalHours = PROACTIVE_GREET_INTERVAL_HOURS } = {}) {
+  const current = Number.isFinite(now) ? now : Date.now();
+  const hours = Number.isFinite(Number(intervalHours)) && Number(intervalHours) > 0 ? Number(intervalHours) : PROACTIVE_GREET_INTERVAL_HOURS;
+  const span = hours * 3_600_000;
+  const sentAt = Date.parse(String(lastSentAt ?? ''));
+  if (Number.isFinite(sentAt) && current - sentAt < span) {
+    return { ok: false, code: 'greeted-recently', reason: `上次主动问候未满 ${hours} 小时，本轮不重复问候。`, measuredAt: sentAt };
+  }
+  if (lastSender === 'outgoing') {
+    const replyAt = Date.parse(String(lastMessageAt ?? ''));
+    if (Number.isFinite(replyAt) && current - replyAt < span) {
+      return { ok: false, code: 'awaiting-reply', reason: `最后一条是本人发出且好友尚未回复，${hours} 小时内不重复问候。`, measuredAt: replyAt };
+    }
+  }
+  return { ok: true };
+}

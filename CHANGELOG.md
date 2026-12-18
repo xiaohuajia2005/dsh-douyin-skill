@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.4.63（2026-12-18 评论分享卡片可读评论原话与来源视频，好友要求看时可点进去看）
+
+- **「分享 @某人 的评论」卡片不再落到未识别。** 现场（12-18 20:41，阿瓦达啃大瓜）对方分享 `@米酒米酒 的评论：刷个抖音感觉丢了一百块`（来源视频《武汉还是太全面了！…》），紧跟着说「你看一下这个视频」；旧解析只认 `MessageItemShareAwemecontainer`，这张卡片（`MessageItemCommentShare*`）落到 `unsupported → unknown`，模型只看到「未识别的消息附件」，回了「这个附件我这边打不开」。`chat-browser.mjs` 现单独识别评论分享卡片：从消息 `_parsedContent` 与 DOM 读取 `comment` / `comment_user_name` / `aweme_title` / `itemId`（评论原文与来源视频标题、评论人、评论 ID），来源视频 ID 仅在会话匹配且服务端消息 ID 可信时采用；`itemId` 非数字按身份冲突处理、不拿不可信 ID 打开。媒体仍记为 `shared-work` 并带 `shareKind:'comment'`，复用既有封面截图、深读与配额链路；卡片截图选择器与兜底点击选择器加入 `MessageItemCommentSharecontainer`。
+- **模型真实看到评论原话。** `agent/projection.mjs` 的 `chatMessageSummary` 与 `chat-agent.mjs` 的 `mediaReplySummary` 新增 `shareKind` 与 `comment:{author,text}`（text ≤500、author ≤120，不向模型暴露 url/videoId/commentId/资源地址）；`sharedCardGuard` 对评论卡片补充提示：可以顺着评论原话接话，但评论不是视频画面证据、不许编造视频内容；卡片级观察 note 同步说明已读评论原文。
+- **好友要求「点进去看」时可深读。** `asksAboutMedia` 补上直接请求看视频的措辞（「你看一下这个视频」「你看看这个」「点进去看看」「打开看看」「这个视频你看一下」「瞅瞅这个作品」等），并新增 `sharedViewRequested(messages,item)`：同一批卡片+文字要求也触发深读；下一轮才追问仍走既有待深读窗口（6 小时）与每日视频配额。非请求类闲聊（「今天好累」「我看了这个视频」）不误触发。
+- **测试 +9（`tests/comment-share.test.mjs`）**：真实 DOM + `_parsedContent` 解析（无头 Edge）、无 `_parsedContent` 的 DOM 兜底、非法 itemId 身份冲突、模型投影与截断、评论提示边界、请求措辞正反例、同批/下一轮深读触发。本文件 9/9 通过；全量 952 项中 4 项为工作区前序未提交改动带来的既有失败（分享冷却断言 1、completeness 定时器 2、media/.venv 隐私扫描 1），与本次改动无关。
+
 ## 1.4.62（2026-12-15 回复轮询与主动发起拆分：令牌只拦模型高危动作）
 
 - **令牌只拦模型可调用的高危动作**，不再拦日常自动运营：保留 `douyin_forward_video`、`douyin_chat_start`、通用 `memory-write`、策略/白名单修改（仅本机入口）与跨收件人/QQ 原始历史写入的人工令牌；白名单内回复、当前好友画像/会话记忆更新（scoped）、自动观看记兴趣、策略范围内的分享/评论/问候按本地开关 + 每日上限 + 冷却 + 安静时段 + 收件人隔离自动执行。`douyin_chat_start` 仍先消费 `chat-start` 令牌再 `chat.start`，无 `humanAuthorized:true` 硬传；`douyin_forward_video` 仍在令牌核对通过后才传 `humanAuthorized:true`。

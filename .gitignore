@@ -76,3 +76,8 @@ desktop.ini
 
 # 空的历史遗留目录
 dsh-douyin-browser-local/
+
+# 本地媒体运行时与模型（体积大，本机环境，不进仓库）
+media/.models/
+media/.venv/
+media/bin/

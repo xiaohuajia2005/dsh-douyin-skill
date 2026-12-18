@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-browser-local",
-  "version": "1.4.62",
+  "version": "1.4.63",
   "type": "module",
   "description": "DSH 原生抖音工具与独立 DeepSeek 本地助手",
   "license": "MIT",
@@ -67,6 +67,7 @@
     "chat-events.mjs",
     "chat-message.mjs",
     "chat-service.mjs",
+    "video-lite-hook.mjs",
     "contact-authorization.mjs",
     "friend-interactions.mjs",
     "friend-interactions-guard.mjs",
