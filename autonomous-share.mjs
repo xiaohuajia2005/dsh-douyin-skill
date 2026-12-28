@@ -152,6 +152,7 @@ export class AutonomousShare {
     if (!evidencePattern.test(evidenceId) || typeof videoId !== 'string' || !/^\d{1,64}$/.test(videoId)) throw fail('自主分享必须引用当前作品的真实观察证据。', 400);
     const observation = this.personaMemory.snapshot().recentObservations.find(item => item.id === evidenceId);
     if (!observation || observation.videoId !== videoId || observation.url !== `https://www.douyin.com/video/${videoId}` || !observation.sources?.includes(this.source) || observation.privacy !== 'internal-reference' || observation.visibility !== 'account-visible-unverified') throw fail('自主分享没有找到该入口实际记录的同一作品观察。');
+    if (observation.kind !== 'visual' || !Number.isInteger(observation.frameCount) || observation.frameCount < 2) throw fail('自主分享至少需要同一作品的两帧真实画面，不能仅凭标题或封面分享。');
     return observation;
   }
   allowed(input, { signal, watchRunId, operationId, sessionId } = {}) {

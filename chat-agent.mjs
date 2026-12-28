@@ -1,3 +1,4 @@
+import { MEMORY_RULES, groundedMemory } from './memory-star.mjs';
 import { loadApiConfig, redact } from './api-agent.mjs';
 import { isChatShareableMemory } from './memory.mjs';
 import { isMemoryVisibleToRecipient } from './memory-sharing.mjs';
@@ -145,7 +146,7 @@ export function sharedReplyContext(agent, messages, snapshot, recipientId = '') 
   let recalled;
   try {
     const store = agent.getMemoryStore ? agent.getMemoryStore() : agent.memoryStore;
-    if (store?.recallForChat) recalled = store.recallForChat({ query, limit: 8 });
+    if (store?.recallForChat) recalled = store.recallForChat({ query, limit: 32 });
   } catch { recalled = { unavailable: true }; }
   const entries = [], seen = new Set(); let remaining = 7_000, crossRecipientSkipped = 0;
   for (const item of recalled?.entries || []) {
@@ -211,6 +212,7 @@ function mediaReplySummary(observation) {
     isPhotoGallery: observation.media.isPhotoGallery === true,
   } : undefined;
   summary.note = bounded(observation.note, 600);
+  if (observation.summary) summary.priorSampleSummary = bounded(observation.summary, 380);
   return summary;
 }
 
@@ -300,11 +302,13 @@ export class ChatAgent {
   async extractMemories({ contact, messages, existing = [], signal } = {}) {
     if (!Array.isArray(messages) || !messages.length) throw new Error('没有可用于记忆整理的对话。');
     if (!this.config.apiKey && !this.replyProvider) throw new Error('未配置 DeepSeek API Key。');
-    const history = messages.filter(message => ['incoming', 'outgoing'].includes(message.sender) && (message.text?.trim() || message.media?.summary))
-      .slice(-16).map(message => `${message.sender === 'incoming' ? '对方' : '我'}：${(message.text?.trim() || message.media?.summary || '').slice(0, 300)}`).join('\n');
-    if (!history) throw new Error('没有可整理的对话正文。');
+    if (contact?.isGroup) return {facts:[], self:[]};
+    const rows = messages.filter(m=>['incoming','outgoing'].includes(m.sender) && m.text?.trim()).slice(-16);
+    if (!rows.length) return {facts:[], self:[]};
+    const history = rows.map((m,i)=>JSON.stringify({ref:i+1,speaker:m.sender==='incoming'?'对方':'我',text:m.text.trim().slice(0,300)})).join('\n');
     const known = (Array.isArray(existing) ? existing : []).slice(0, 10).map(item => '- ' + String(item.text || '').slice(0, 120)).join('\n');
-    const { system, user } = buildMemoryExtractPrompts({ known, history });
+    const { system: base, user } = buildMemoryExtractPrompts({ known, history });
+    const system = base + '\n' + MEMORY_RULES;
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let result;
@@ -330,13 +334,13 @@ export class ChatAgent {
       for (const item of items.slice(0, max)) {
         const text = String(item?.text || '').replace(/[\u0000-\u001f\u007f]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 160);
         if (text.length < 4 || text.length > 160 || sensitive.test(text)) continue;
-        out.push({ text, kind: kinds(item?.kind), importance: Math.max(1, Math.min(5, Number.isSafeInteger(item?.importance) ? item.importance : 3)) });
+        out.push({ text, ref:item?.ref, kind: kinds(item?.kind), importance: Math.max(1, Math.min(5, Number.isSafeInteger(item?.importance) ? item.importance : 3)) });
       }
       return out;
     };
     return {
-      facts: sanitize(data?.facts, kind => ['preference', 'event', 'promise', 'fact'].includes(kind) ? kind : 'fact', 3),
-      self: sanitize(data?.self, kind => kind === 'preference' ? 'preference' : 'trait', 1).map(item => ({ text: item.text, kind: item.kind })),
+      facts: sanitize(data?.facts, kind => ['preference', 'event', 'promise', 'fact'].includes(kind) ? kind : 'fact', 3).map(i=>groundedMemory(i,rows,contact)).filter(Boolean).sort((a,b)=>a.ref-b.ref),
+      self: sanitize(data?.self, kind => kind === 'preference' ? 'preference' : 'trait', 1).map(i=>groundedMemory(i,rows,contact,true)).filter(Boolean),
     };
   }
   // 2026-12-12：把一天里跟某个人的往来压成日报。复用记忆整理那条通道（宿主 replyProvider 优先），
@@ -561,7 +565,7 @@ export class ChatAgent {
       const emojiGuidance = allowedEmoji.length ? buildEmojiGuidance(allowedEmoji) : '';
       const watchContext=observingVideo?{persona:redact(manualPersona.slice(0,6000),[this.config.apiKey]),interests:(snapshot?.interests||[]).filter(i=>['like','dislike'].includes(i.signal)&&i.evidenceCount>0).slice(0,15).map(i=>({topic:String(i.topic).slice(0,100),signal:i.signal})),previousNote:typeof videoWatching?.previousNote==='string'?redact(videoWatching.previousNote.slice(0,1000),[this.config.apiKey]):'',segments:Number.isFinite(videoWatching?.segments)?videoWatching.segments:1,playbackProgressSeconds:Number.isFinite(videoWatching?.playbackProgressSeconds)?videoWatching.playbackProgressSeconds:null,frames:Number.isFinite(videoWatching?.frames)?videoWatching.frames:null,reachedEnd:videoWatching?.reachedEnd===true}:undefined;
       const searchable = Boolean(this.searchProvider) && purpose === 'reply' && !proactive;
-      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot, recipientId)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + (watchRecall ? '\n\n' + String(watchRecall).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 900) : '') + evidenceGuard + followUpGuardText + pendingGuard + TIME_GUARD+(safetyNote ? '\n\n'+String(safetyNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,600) : '')+(searchable ? buildSearchGuidance() : '')+(wikiContext ? '\n\n' + String(wikiContext).slice(0, 4000) : '');
+      const basePrompt=observingVideo ? buildWatchDecisionPrompt(watchContext) : PROMPT+sharedReplyContext(this, messages, snapshot, recipientId)+(manualPersona.trim() ? '\n\n共同手编人格卡决定本轮的角色称呼、性格、情绪与关系表达习惯；事实、隐私、当前会话范围和工具权限仍遵守上面的边界。不带出人格生成区原文或其他人的私聊。\n'+JSON.stringify(redact(manualPersona.slice(0,18_000),[this.config.apiKey])) : '\n\n当前没有可用的共同手编人格卡，使用可用的共同角色底稿；若两者都没有，使用自然简短的聊天语气，不声称已加载人格或虚构设定。')+conversationContext(conversation)+STYLE_GUIDE+(memoryContext ? '\n\n记忆只作背景。以当前好友最新明确说法为准，先接住本轮问题，分清双方说过的话。旧事若矛盾就先澄清，不要补写经历。\n'+String(memoryContext).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1400) : '')+(styleNote ? '\n\n'+String(styleNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,1200) : '')+(trends ? '\n\n最近网上的热梗和话题（只在自然时用，不硬塞）：'+String(trends).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,800) : '')+(proactive ? PROACTIVE_GUIDANCE + buildProactiveOpening(proactiveKind, proactiveLastText) + repeatGuard : '')+outputGuidance+emojiGuidance+referenceGuard+(memeContext ? '\n\n' + String(memeContext).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 1200) : '') + (watchRecall ? '\n\n' + String(watchRecall).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 900) : '') + evidenceGuard + followUpGuardText + pendingGuard + TIME_GUARD+(safetyNote ? '\n\n'+String(safetyNote).replace(/[\u0000-\u001f\u007f]/gu,' ').slice(0,600) : '')+(searchable ? buildSearchGuidance() : '')+(wikiContext ? '\n\n' + String(wikiContext).slice(0, 4000) : '');
       const cancelled = new Promise((_, reject) => { abortHandler = () => reject(combined.reason); combined.addEventListener('abort', abortHandler, { once: true }); });
       // 识别遍跑在竞速之前：中途被取消时这个 promise 会先 reject，没人接就会冒未处理拒绝。
       cancelled.catch(() => {});

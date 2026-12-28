@@ -1,3 +1,15 @@
+// Pending messages can lose new-tail classification before the server confirms them.
+// Remember identity only. A pending, ambiguous, changed or failed bubble never counts.
+export function trackOutgoingReadback(messages, beforeIds, readbackTarget, candidates) {
+  for (const item of messages) {
+    if (!item.id || beforeIds.has(item.id) || item.direction !== 'outgoing' || item.arrivalClassification !== 'new-tail' || readbackComparable(item.text) !== readbackTarget) continue;
+    if (!candidates.has(item.id)) candidates.set(item.id, messageFingerprint(item));
+  }
+  if (candidates.size !== 1) return null;
+  const matched = messages.filter(item => candidates.has(item.id) && item.direction === 'outgoing' && readbackComparable(item.text) === readbackTarget && candidates.get(item.id) === messageFingerprint(item));
+  return matched.length === 1 ? matched[0] : null;
+}
+export const readbackComparable = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2067,8 +2079,7 @@ export class ChatBrowser {
           const after = await page.evaluate(readConversationDom, { ...expectedDomIdentity(contact), allowWeak: weak });
           if (!matches(after)) return { ...receipt, confirmed: false, deliveryUncertain: true, reason: '发送后会话发生变化，未再次发送。' };
           const messages = this.publicMessages(recipientId, after.messages);
-          for (const item of messages) if (item.direction === 'outgoing' && item.text === message.trim() && item.arrivalClassification === 'new-tail' && !beforeIds.has(item.id) && item.serverConfirmed !== false && !item.pending && !item.failed) sentCandidates.set(item.id, messageFingerprint(item));
-          const sent = sentCandidates.size === 1 ? messages.find(item => sentCandidates.has(item.id) && item.direction === 'outgoing' && item.text === message.trim() && sentCandidates.get(item.id) === messageFingerprint(item)) : null;
+          const sent = trackOutgoingReadback(messages,beforeIds,readbackComparable(message),sentCandidates);
           if (sent && sent.serverConfirmed !== false && !sent.failed && !sent.pending) return { ...receipt, confirmed: true, messageId: sent.id, deliveryUncertain: false, ...(clearedDraft ? { clearedDraft } : {}) };
           if (sent?.failed) return { ...receipt, confirmed: false, deliveryUncertain: true, reason: '网页显示发送失败，未自动重试。' };
           stop(signal);

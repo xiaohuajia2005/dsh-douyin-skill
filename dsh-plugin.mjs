@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import { startWatchdog } from './watchdog.mjs';
+import { dispatchAlerts, readAlertConfig } from './watchdog-alerts.mjs';
 import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=21';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -286,6 +289,7 @@ export async function apply(ctx, config = {}) {
   const definitions = createNativeToolDefinitions({ ctx, getController, getWatch, getSpark, getDiagnostics, attachPersona:personaBinding.attach });
   const disposers = [];
   const launchLifetime = new AbortController();
+  let watchdogHandle;
   let commandFiber, settingsFiber, cleanupPromise, cleanupFailed = false;
   const teardown = () => cleanupPromise ??= (async () => {
     disposed = true;
@@ -305,6 +309,7 @@ export async function apply(ctx, config = {}) {
     // 收尾绝不抛错：宿主那边 dispose 一旦 reject，退出码会变成 1，
     // Electron 外壳就把它当「后端异常退出」弹窗，看起来和卡死一样。宁可只打一行日志。
     try {
+      await shutdown.step('plugin.watchdog', () => watchdogHandle?.stop?.(), 200);
       await shutdown.step('plugin.reply-daemon', () => replyDaemon.close(), 400);
       await shutdown.step('plugin.friends', () => friendInteractions.close(), 600);
       await shutdown.step('plugin.watch-schedule', () => watchSchedule.close(), 500);
@@ -383,6 +388,49 @@ export async function apply(ctx, config = {}) {
     } else {
       const commands = optionalService(ctx, 'commands');
       if (commands) disposers.push(commands.register(createNativeLaunchCommand({ getController, lifetimeSignal: launchLifetime.signal })));
+    }
+    // 2026-12-25：会话质量看门狗（只读规则 + 日报 + 实时异常上报给 Agent 接管）。DOUYIN_WATCHDOG=off 可关闭；DOUYIN_WATCHDOG_ALERT=off 只关上报。
+    if (String(process.env.DOUYIN_WATCHDOG ?? '').toLowerCase() !== 'off' && runtimePaths?.stateDir) {
+      try {
+        const wdStateDir = runtimePaths.stateDir;
+        let alertChain = Promise.resolve();
+        const logWatchdog = (event, payload) => { try { ctx.logger?.info?.(`[douyin-watchdog] ${event} ${JSON.stringify(payload)}`); } catch { /* 日志失败不影响 */ } };
+        const sendAlertToAgent = async ({ message, stateDir }) => {
+          // 2026-12-25：告警投递到独立的 DSH 自动化任务（schedule.submit），在它自己的后台会话里核查/接管，
+          // 不再 followup 当前 live 主会话，避免把看门狗报告刷进用户正在聊的窗口。
+          const scheduleSvc = optionalService(ctx, 'schedule');
+          const cfg = readAlertConfig(stateDir);
+          const taskId = cfg.automationTaskId;
+          const debug = {
+            at: new Date().toISOString(), mode: 'automation-task', taskId: taskId || null,
+            submitAvailable: typeof scheduleSvc?.submit === 'function', messageLength: message.length,
+          };
+          try {
+            fs.mkdirSync(path.join(stateDir, 'watchdog'), { recursive: true });
+            fs.writeFileSync(path.join(stateDir, 'watchdog', 'agent-notify-debug.json'), JSON.stringify(debug, null, 2));
+          } catch { /* 调试文件写不进不影响上报 */ }
+          if (!taskId) return { ok: false, error: '未配置自动化任务：state/watchdog/agent-alert-config.json 缺 automationTaskId' };
+          if (typeof scheduleSvc?.submit !== 'function') return { ok: false, error: 'schedule 服务不可用（ctx.get("schedule").submit 缺失），无法投递自动化任务' };
+          try { await scheduleSvc.submit(taskId, { text: message }); }
+          catch (error) { return { ok: false, error: 'schedule.submit 失败：' + (error?.message || String(error)) }; }
+          return { ok: true, agentId: 'schedule:' + taskId, mode: 'automation-task' };
+        };
+        const onWatchdogReport = (result) => {
+          alertChain = alertChain
+            .then(() => dispatchAlerts({ stateDir: wdStateDir, report: result.report, send: sendAlertToAgent, logger: logWatchdog }))
+            .then((outcome) => {
+              if (outcome?.sent || outcome?.reason === 'send-failed' || outcome?.reason === 'rate-limited') {
+                logWatchdog('watchdog.alert.' + String(outcome.reason).replace('-', '_'), { sent: outcome.sent, count: (outcome.due || []).length, agentId: outcome.agentId || null, error: outcome.error || null });
+              }
+              return outcome;
+            })
+            .catch((error) => { logWatchdog('watchdog.alert.error', { message: error?.message || String(error) }); });
+          return alertChain;
+        };
+        // 2026-12-25：关闭实时 fs.watch，改为插件在后台每 5 分钟巡检一次；专用浏览器关闭时不巡检、不上报，
+        // 由 watchSchedule/replyDaemon 保持插件进程生命周期，浏览器恢复后自动续上。
+        watchdogHandle = startWatchdog({ stateDir: wdStateDir, onReport: onWatchdogReport, logger: logWatchdog, requireBrowser: true, watch: false, intervalMs: 5 * 60_000, pollMs: 5 * 60_000, initialDelayMs: 5_000 });
+      } catch (error) { console.warn('[douyin] WatchDog 启动失败：', error?.message || String(error)); }
     }
     watchSchedule.start();
     void friendInteractions.start();
