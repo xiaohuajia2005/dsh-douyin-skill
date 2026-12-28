@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.4.64（2026-12-28 对话记忆修订、会话质量巡检看门狗与本地 Wiki 学习）
+
+- **对话记忆修订与隔离。** `memory-star.mjs` 新增修订状态机：明确更正（如「我现在不喜欢了」）把旧偏好移出当前列表并保留本地版本记录；说法相反但未明确更正先搁置，等待第二条依据，重复读取同一条消息不算新依据；自身偏好需两条不同的我方表述。每个范围保留最近 24 条修订、24 条待判断项、160 条防重记录。`self` 全局记忆不再收录带好友名字、称呼或「主人」的文本，`contextFor` 读取时再次过滤。`chat-agent.mjs` 记忆抽取改为带 `ref` 编号的 JSON，程序按发言人与原文复核；群聊、媒体摘要与无法核对的偏好不作为个人偏好依据；共享记忆召回上限 8 → 32；媒体回复摘要补 `priorSampleSummary`。
+- **会话质量看门狗。** 新增 `watchdog.mjs`（规则优先、零模型调用：服务健康、问候覆盖、交付不确定、媒体证据链、自我行为断言、未知附件误读、重复回复等只读检查，输出 Markdown + HTML + JSON 日报与人工复核记录）、`watchdog-alerts.mjs`（告警合并去重、每小时/每日限额，投递到配置的独立 DSH 自动化任务 `automationTaskId`，不刷当前会话）、`watchdog-cli.mjs`（`run / report / review / status / alerts / ack`）。插件在专用浏览器运行时每 5 分钟巡检一次；`DOUYIN_WATCHDOG=off` 关闭巡检，`DOUYIN_WATCHDOG_ALERT=off` 只关上报。配置与规则见 `CHAT-MEMORY.md`。
+- **本地 Wiki 学习。** `wiki-bridge.mjs` 在 `wiki-injection.json` 开启 `localLearning` 后改用有限的本地标签与梗检索：仅公开报告进入 `learning/public.json` 与学习笔记，单聊标签按会话哈希隔离在 `learning/private/`；关闭后恢复原 Wiki 桥接。`meme-wiki.mjs` 支持更长短语与显式问梗（「XX 是什么梗 / 什么意思」），英文术语保持词边界。
+- **回复与分享可靠性。** `chat-browser.mjs` 抽出 `trackOutgoingReadback`：发送回读只认唯一一条 `new-tail` 且指纹一致的己方消息，pending / failed / 变化中的气泡不算。`chat-service.mjs` 轮询联系人按「已通知 > 紧急 > 轮转」排序（`rankPollContacts`）；分享卡片先落 `sharedWork` 元数据再决定是否深读；新增 `canSampleDirect` 配额兜底（当日共享用量 < 3）。`autonomous-share.mjs` 要求自主分享引用同一作品至少两帧真实画面的视觉观察，拒绝单帧或纯 DOM/标题元数据。
+- **打包与文档。** `package.json` 的 `files` 补入 `wiki-bridge.mjs`、`watchdog.mjs`、`watchdog-alerts.mjs`、`watchdog-cli.mjs`；新增 `CHAT-MEMORY.md` 说明记忆更新、巡检配置与离线验证。
+- **测试 968 项全绿。** 新增 `tests/memory-revision.test.mjs`、`tests/quality-local.test.mjs`、`tests/watchdog-quiet.test.mjs`，更新 `tests/inbound-shares.test.mjs`；`tests/memory-revision.test.mjs`、`tests/watchdog-quiet.test.mjs` 转 LF 以通过仓库换行规范测试；`tests/automation-switches.test.mjs` 的固定日期用例改为跟随夹具时间，不再依赖运行当天日期；`tests/completeness.test.mjs` 的挂起模型夹具加保活动计时器，避免事件循环提前退出。README 测试计数 926 → 968，版本号 1.4.63 → 1.4.64。
+
 ## 1.4.63（2026-12-18 评论分享卡片可读评论原话与来源视频，好友要求看时可点进去看）
 
 - **「分享 @某人 的评论」卡片不再落到未识别。** 现场（12-18 20:41，阿瓦达啃大瓜）对方分享 `@米酒米酒 的评论：刷个抖音感觉丢了一百块`（来源视频《武汉还是太全面了！…》），紧跟着说「你看一下这个视频」；旧解析只认 `MessageItemShareAwemecontainer`，这张卡片（`MessageItemCommentShare*`）落到 `unsupported → unknown`，模型只看到「未识别的消息附件」，回了「这个附件我这边打不开」。`chat-browser.mjs` 现单独识别评论分享卡片：从消息 `_parsedContent` 与 DOM 读取 `comment` / `comment_user_name` / `aweme_title` / `itemId`（评论原文与来源视频标题、评论人、评论 ID），来源视频 ID 仅在会话匹配且服务端消息 ID 可信时采用；`itemId` 非数字按身份冲突处理、不拿不可信 ID 打开。媒体仍记为 `shared-work` 并带 `shareKind:'comment'`，复用既有封面截图、深读与配额链路；卡片截图选择器与兜底点击选择器加入 `MessageItemCommentSharecontainer`。
