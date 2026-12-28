@@ -12,7 +12,7 @@ import { AutonomousShare, inQuietHours, shanghaiHour } from '../autonomous-share
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'automation-switches-'));
 const RECIPIENT = `conv:${'a'.repeat(64)}`;
-const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const today = (ms = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
 
 function shareFixture(now = Date.now(), { policy = {}, ledger = null, switches = null } = {}) {
   const stateDir = tmp();
@@ -78,7 +78,7 @@ test('S4 安静时段拒绝自主分享（含跨午夜 23:00–08:00）', () => 
 
 test('S5 每日分享上限用尽后拒绝新的分享，即使操作本身已预留也不放宽', () => {
   const now = Date.parse('2026-12-15T06:00:00Z');
-  const date = today();
+  const date = today(now);
   const base = { videoId: '123456', evidenceId: `video:${'b'.repeat(64)}`, recipientId: RECIPIENT, day: date, source: 'dsh', pid: 1, status: 'confirmed', startedAt: new Date(now - 3_600_000).toISOString() };
   const ledger = { version: 1, days: { [date]: 1 }, operations: [{ ...base, operationId: 'old-1' }] };
   const { share } = shareFixture(now, { policy: { dailyLimit: 1, ...quietFreeWindow(now) }, ledger });
@@ -89,7 +89,7 @@ test('S5 每日分享上限用尽后拒绝新的分享，即使操作本身已�
 
 test('S6 同一收件人在冷却期内不重复分享，超过冷却期才放行到下一步校验', () => {
   const now = Date.parse('2026-12-15T06:00:00Z');
-  const date = today();
+  const date = today(now);
   const recent = { operationId: 'old-1', videoId: '123456', evidenceId: `video:${'b'.repeat(64)}`, recipientId: RECIPIENT, day: date, source: 'dsh', pid: 1, status: 'confirmed', startedAt: new Date(now - 2 * 3_600_000).toISOString() };
   const ledger = { version: 1, days: { [date]: 1 }, operations: [recent] };
   const within = shareFixture(now, { policy: { dailyLimit: 5, recipientCooldownHours: 24, ...quietFreeWindow(now) }, ledger });

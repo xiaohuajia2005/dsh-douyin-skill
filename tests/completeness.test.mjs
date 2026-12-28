@@ -91,7 +91,7 @@ test('assess: 模型异常、超时、格式不对都按完整降级', async () 
   const r2 = await garbage.assessMessageCompleteness({ messages: [msg('m1', '在吗')], pendingIds: ['m1'] });
   assert.equal(r2.incomplete, false);
   assert.equal(r2.degraded, true);
-  const hang = new ChatAgent({ config, replyProvider: ({ signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(new Error('timeout'))); }) });
+  const hang = new ChatAgent({ config, replyProvider: ({ signal }) => new Promise((resolve, reject) => { const keepAlive = setTimeout(() => reject(new Error('timeout')), 1_000); signal.addEventListener('abort', () => { clearTimeout(keepAlive); reject(new Error('timeout')); }); }) });
   const r3 = await hang.assessMessageCompleteness({ messages: [msg('m1', '在吗')], pendingIds: ['m1'], timeoutMs: 30 });
   assert.equal(r3.incomplete, false);
   assert.equal(r3.degraded, true);
