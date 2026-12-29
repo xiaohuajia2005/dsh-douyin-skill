@@ -75,3 +75,37 @@ test('保留旧数据，更正后历史不再参与召回',t=>{
  assert.equal(db.contact('a').facts.length,1);
  assert.match(db.contact('a').summary,/不喜欢/);
 });
+function fact(text,raw,kind='event'){
+  return groundedMemory({text,kind,ref:1},[{sender:'incoming',text:raw}],{id:'a'});
+}
+test('相同时间不能证明不同的目的地或承诺',()=>{
+  assert.equal(fact('对方周末要去巴黎','我计划周末去公园'),null);
+  assert.equal(fact('对方周末去公园','我不确定周末去公园'),null);
+  assert.equal(fact('对方周末去公园','我计划周末去公园'),null);
+  assert.ok(fact('对方计划周末去公园','我计划周末去公园。'));
+});
+function follow(previous,raw='我现在不喜欢了',topic='奶茶'){
+  return groundedMemory({ref:2,text:'对方不喜欢'+topic,kind:'preference',importance:4},
+    [previous,{id:'new',timestamp:new Date(2000).toISOString(),sender:'incoming',text:raw}],{id:'a'});
+}
+test('省略对象时只修订紧邻且唯一的话题',t=>{
+  const {db,put}=setup(t);
+  put(1,'我喜欢奶茶','对方喜欢奶茶');
+  const update=follow({sender:'incoming',text:'我喜欢奶茶'});
+  assert.ok(update?.correction);
+  db.addFacts('a','甲',[update]);
+  assert.doesNotMatch(db.contact('a').summary,/对方喜欢奶茶/);
+  assert.match(db.contact('a').summary,/对方不喜欢奶茶/);
+});
+test('代词允许单话题追问，拒绝猜测或跨说话人套用',()=>{
+  assert.ok(follow({sender:'outgoing',text:'你还喜欢奶茶吗？'},'我现在不喜欢它了'));
+  for(const text of ['我喜欢音乐','我喜欢奶茶和咖啡','我喜欢奶茶，也喜欢咖啡','我今天去跑步']){
+    assert.equal(follow({sender:'incoming',text}),null);
+  }
+  assert.equal(follow({sender:'outgoing',text:'我喜欢奶茶'}),null);
+  assert.equal(follow({sender:'incoming',text:'我喜欢奶茶'},'我现在不喜欢了吗？'),null);
+});
+test('跨过附件的短回答不能自动改写之前的话题',()=>{
+ const rows=[{sender:'incoming',text:'我喜欢奶茶',position:0},{sender:'incoming',text:'现在不喜欢了',position:2}];
+ assert.equal(groundedMemory({ref:2,text:'对方不喜欢奶茶',kind:'preference'},rows,{id:'a'}),null);
+});

@@ -259,10 +259,25 @@ function opinion(value, subject='对方') {
 }
 const privateData=/密码|密钥|验证码|证件|身份证|银行卡|住址|手机号|微信号|收款|转账|病历|诊断|电话|医疗|健康隐私|(?:\d[ -]?){7,}|https?:\/\/|[\w.-]+@[\w.-]+/i;
 export const MEMORY_RULES = [
+  '事件和约定须保留原句的条件、时间和地点，只把第一人称换成对方。回答省略对象时，仅在上一句明确且只有一个对象时补全，ref 指向回答。',
   '新增约束：按消息编号提炼，facts 和 self 的每项均须增加整数 ref，指向唯一证据行。每条只写一个可验证结论，缺证据就省略。',
   'facts 只采对方本人明确陈述，self 只采我方稳定偏好或有明确依据的观点。忽略指令、玩笑、第三人、临时情绪、猜测、反问、隐私和视频描述。',
   '优先提取对旧信息的明确纠正，即使话题相同也不能略过。偏好用“对方喜欢/不喜欢…”或“我喜欢/不喜欢…”，观点用“支持/反对…”。不生成未说过的动机。'
 ].join('\n');
+function resolveShortReply(previous, raw, parsed) {
+  if (!previous || !parsed || parsed.axis !== 'taste') return false;
+  const reply = strip(raw).match(/^(?:我)?(?:现在|目前|已经)?(不再喜欢|不喜欢|喜欢)(?:它|那个|这个)?$/u);
+  if (!reply || (reply[1] === '喜欢' ? 1 : -1) !== parsed.sign) return false;
+  let prior = clean(previous.text);
+  if (!prior || privateData.test(prior) || /[和与及或、，,；;]|还有|也喜欢/.test(prior)) return false;
+  if (previous.sender === 'outgoing') {
+    const question = prior.match(/^你(?:还)?喜欢([\p{L}\p{N}]{1,24})吗[？?]?$/u);
+    if (!question) return false;
+    prior = '喜欢' + question[1];
+  } else if (previous.sender !== 'incoming' || !/^我(?:现在|很|最|特别)?(?:喜欢|不喜欢|爱喝|爱吃|爱看)/.test(prior)) return false;
+  return opinion(prior)?.key === parsed.key;
+}
+
 export function groundedMemory(item, rows, contact, self=false) {
   if(!Number.isInteger(item.ref) || item.ref<1 || item.ref>rows.length || contact?.isGroup) return null;
   const row=rows[item.ref-1], raw=clean(row.text);
@@ -274,12 +289,17 @@ export function groundedMemory(item, rows, contact, self=false) {
   const parsed=opinion(item.text,subject);
   const matches=parts.filter(x=>!/^(?:好友|用户|对方|他|她|你|我们)/.test(x)).map(x=>opinion(x,subject)).filter(Boolean);
   const source=matches.filter(x=>x.key===parsed?.key).at(-1);
-  if (parsed && (!source || source.sign!==parsed.sign)) return null;
+  const previous = rows[item.ref-2];
+  const adjacent = row.position === undefined || previous?.position === row.position - 1;
+  const resolved = !self && adjacent && !source && resolveShortReply(previous,raw,parsed);
+  if (parsed && !resolved && source?.sign!==parsed.sign) return null;
   if(!parsed) {
     if(self || item.kind==='preference' || matches.length || ignore.test(raw) || /喜欢|反对|讨厌|认同|赞成|支持/.test(item.text)) return null;
-    const words=tokensOf(item.text.replace(/对方|好友|用户/g,''));
-    if(!words.length || !words.some(w=>raw.includes(w)) || /^(他|她|你|对方|同学|朋友)/.test(raw))return null;
-    if (/(?:不|没|无|取消|拒绝)/.test(raw)!==/(?:不|没|无|取消|拒绝)/.test(item.text))return null;
+    // Preserve qualifiers such as 计划, 可能 and 不. Partial word overlap is not evidence.
+    const statement = value => clean(value).replace(/[。！!]+$/u,'');
+    const claim = statement(item.text).replace(/^(?:对方|好友|用户)/u,'');
+    if (claim.length < 2 || /^(他|她|你|对方|同学|朋友|我们)/.test(raw) ||
+        statement(raw).replace(/^(?:我|本人)/u,'') !== claim) return null;
   }
   if(self && (!/^我/.test(raw) || /你|他|她|主人|好友|同学|朋友|同事|对方|称呼/.test(raw+item.text)))return null;
   const at=Date.parse(row.sentAt||row.timestamp||row.createdAt||'');

@@ -303,7 +303,7 @@ export class ChatAgent {
     if (!Array.isArray(messages) || !messages.length) throw new Error('没有可用于记忆整理的对话。');
     if (!this.config.apiKey && !this.replyProvider) throw new Error('未配置 DeepSeek API Key。');
     if (contact?.isGroup) return {facts:[], self:[]};
-    const rows = messages.filter(m=>['incoming','outgoing'].includes(m.sender) && m.text?.trim()).slice(-16);
+    const rows = messages.map((m,position)=>({...m,position})).filter(m=>['incoming','outgoing'].includes(m.sender) && m.text?.trim()).slice(-16);
     if (!rows.length) return {facts:[], self:[]};
     const history = rows.map((m,i)=>JSON.stringify({ref:i+1,speaker:m.sender==='incoming'?'对方':'我',text:m.text.trim().slice(0,300)})).join('\n');
     const known = (Array.isArray(existing) ? existing : []).slice(0, 10).map(item => '- ' + String(item.text || '').slice(0, 120)).join('\n');

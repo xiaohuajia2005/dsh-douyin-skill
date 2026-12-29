@@ -207,6 +207,16 @@ export async function dispatchAlerts({ stateDir, report, now = Date.now(), send 
   const minRank = SEV_RANK[config.minSeverity] || SEV_RANK.warn;
   const active = collectActiveItems(report).filter(item => config.quiet || (SEV_RANK[item.severity] || 0) >= minRank);
   result.active = active.length;
+  // Keep existing IDs (including acknowledgements and backoff) until recovery.
+  // Only the reporting day is ignored. Severity, evidence and message IDs remain.
+  if (config.quiet) {
+    const identity = key => String(key).replace(/^(finding|check)\|[^|]*\|/, '$1|');
+    const previous = new Map(Object.values(state.alerts).map(a => [identity(a.key), a.id]));
+    for (const item of active) {
+      const id = previous.get(identity(item.key));
+      if (id) item.id = id;
+    }
+  }
   const activeIds = new Set(active.map(item => item.id));
   const iso = new Date(now).toISOString();
 
@@ -239,6 +249,8 @@ export async function dispatchAlerts({ stateDir, report, now = Date.now(), send 
       state.history.push({ at: iso, id: item.id, action: 'detected', severity: item.severity, checkId: item.checkId, code: item.code });
     } else {
       const gap = now - Date.parse(prev.lastSeenAt);
+      prev.day = item.day;
+      prev.key = item.key;
       if (prev.severity !== item.severity || !(gap >= 0 && gap <= 12 * MIN)) prev.samples = 1;
       else if (gap >= MIN) prev.samples = (prev.samples || 1) + 1;
       Object.assign(prev, {
