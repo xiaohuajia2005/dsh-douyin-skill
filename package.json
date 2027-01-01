@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-browser-local",
-  "version": "1.4.63",
+  "version": "1.4.65",
   "type": "module",
   "description": "DSH 原生抖音工具与独立 DeepSeek 本地助手",
   "license": "MIT",
@@ -23,7 +23,7 @@
   ],
   "engines": {
     "node": ">=22.13",
-    "dsh": ">=0.2.0-rc.2 <0.2.1-0 || >=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+    "dsh": ">=0.2.0-rc.2 <0.2.1-0 || >=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-rc.1 <0.4.1-0"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs"
@@ -68,6 +68,7 @@
     "chat-message.mjs",
     "chat-service.mjs",
     "video-lite-hook.mjs",
+    "wiki-bridge.mjs",
     "contact-authorization.mjs",
     "friend-interactions.mjs",
     "friend-interactions-guard.mjs",
@@ -140,7 +141,9 @@
     "assets/brand.ico",
     "assets/brand.png",
     "assets/PROVENANCE.json",
-    "reply-daemon.mjs"
+    "reply-daemon.mjs",
+    "watchdog.mjs",
+    "watchdog-alerts.mjs","watchdog-cli.mjs"
   ],
   "exports": {
     ".": "./dsh-plugin.mjs",
@@ -166,7 +169,7 @@
     "win32"
   ],
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.0-rc.2 <0.2.1-0 || >=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+    "@deepseek-ai/dsh": ">=0.2.0-rc.2 <0.2.1-0 || >=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-rc.1 <0.4.1-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {

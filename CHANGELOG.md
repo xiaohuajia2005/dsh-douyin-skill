@@ -1,5 +1,9 @@
 # 更新记录
 
+## 1.4.65（2027-01-01 适配 DSH 0.4.0-rc.2 宿主版本区间）
+
+- **修复 DSH 升级到 0.4.0-rc.2 后插件被版本检查拒载。** `package.json` 的 `engines.dsh` 与 `peerDependencies["@deepseek-ai/dsh"]` 原区间止于 `<0.4.0-0`，0.4.0-rc.2 被判为不满足要求，profile 启动时直接跳过本插件（抖音回复、面板、工具全部离线）。两处同步追加 `|| >=0.4.0-rc.1 <0.4.1-0`（含 0.4.0-rc.1/rc.2 与 0.4.0 正式版，不含 0.4.1 预发布），`package-lock.json` 同步。无运行时代码改动；P7（engines 与 peer 一致 + peer optional）测试继续守门。
+
 ## 1.4.63（2026-12-18 评论分享卡片可读评论原话与来源视频，好友要求看时可点进去看）
 
 - **「分享 @某人 的评论」卡片不再落到未识别。** 现场（12-18 20:41，阿瓦达啃大瓜）对方分享 `@米酒米酒 的评论：刷个抖音感觉丢了一百块`（来源视频《武汉还是太全面了！…》），紧跟着说「你看一下这个视频」；旧解析只认 `MessageItemShareAwemecontainer`，这张卡片（`MessageItemCommentShare*`）落到 `unsupported → unknown`，模型只看到「未识别的消息附件」，回了「这个附件我这边打不开」。`chat-browser.mjs` 现单独识别评论分享卡片：从消息 `_parsedContent` 与 DOM 读取 `comment` / `comment_user_name` / `aweme_title` / `itemId`（评论原文与来源视频标题、评论人、评论 ID），来源视频 ID 仅在会话匹配且服务端消息 ID 可信时采用；`itemId` 非数字按身份冲突处理、不拿不可信 ID 打开。媒体仍记为 `shared-work` 并带 `shareKind:'comment'`，复用既有封面截图、深读与配额链路；卡片截图选择器与兜底点击选择器加入 `MessageItemCommentSharecontainer`。
