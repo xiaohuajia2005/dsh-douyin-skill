@@ -1,4 +1,4 @@
-import { interactionStatus } from './interaction-status.mjs';
+import { interactionStatus } from './interaction-status.mjs?v=2';
 import { SETTINGS_SECTIONS } from './settings-sections.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 

@@ -9,7 +9,7 @@
 //   · 历史 context 里已有同 ID 但指纹不同 → 视为内容被改，跳过。
 // 找不到就返回空数组 —— 宁可不评论，也不去评论一个对方没提的作品。
 // ============================================================
-import { messageFingerprint } from './fingerprint.mjs';
+import { messageFingerprint } from './fingerprint-v2.mjs';
 
 export function referencedSharedWork(contact, incoming, context, messages) {
   if (incoming.some(message => message.media?.type === 'shared-work')) return [];

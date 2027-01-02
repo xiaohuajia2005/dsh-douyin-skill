@@ -124,7 +124,22 @@ export class AutonomousShare {
     const receivedRecipients = typeof videoId === 'string' && /^\d{1,64}$/.test(videoId) ? inboundReceipts(this.stateDir, { videoId, now: this.now() }).filter(item => permitted.has(item.recipientId)).map(({ recipientId, at }) => ({ recipientId, at })) : [];
     const sharePolicy = this.policy();
     const dailyRemaining = Math.max(0, sharePolicy.dailyLimit - (this.ledger().days[day(this.now())] || 0));
-    return { enabled: state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0 && dailyRemaining > 0 && !inQuietHours(shanghaiHour(this.now()), sharePolicy.quietStartHour, sharePolicy.quietEndHour), dailyRemaining, paused: state.paused, recipients: state.shareableRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
+    // 2026-12-20：收件人冷却期内的好友不再出现在可选 recipients 里（之前只拦在 allowed() 抛错，
+    // 观看循环不知道，一挑到冷却中的好友就整场失败）。cooldownRecipients 留给调用方展示原因。
+    const cooldownMs = sharePolicy.recipientCooldownHours * 3_600_000, cooldownNow = this.now();
+    const cooldownMap = new Map();
+    for (const item of this.ledger().operations) {
+      if (!processedStatuses.has(item.status) || !item.recipientId) continue;
+      const at = Date.parse(item.startedAt || item.completedAt || '');
+      if (Number.isFinite(at) && cooldownNow - at < cooldownMs) {
+        const until = at + cooldownMs;
+        const previous = cooldownMap.get(item.recipientId);
+        if (!previous || until > previous.until) cooldownMap.set(item.recipientId, { until, since: at });
+      }
+    }
+    const eligibleRecipients = state.shareableRecipients.filter(item => !cooldownMap.has(item.id));
+    const cooldownRecipients = state.shareableRecipients.filter(item => cooldownMap.has(item.id)).map(item => ({ id: item.id, name: item.name, until: new Date(cooldownMap.get(item.id).until).toISOString() }));
+    return { enabled: state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0 && dailyRemaining > 0 && !inQuietHours(shanghaiHour(this.now()), sharePolicy.quietStartHour, sharePolicy.quietEndHour), dailyRemaining, paused: state.paused, recipients: eligibleRecipients, cooldownRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
   }
   configure(input = {}, { explicit = false } = {}) {
     if (!explicit) throw fail('自主分享许可只能由用户在本机设置。', 403);

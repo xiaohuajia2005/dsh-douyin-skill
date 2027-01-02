@@ -8,7 +8,7 @@
 //   backlogOutgoingReadback   —— 补答之后，读回那条出站消息确认真的发出去了。
 // 任何一环证据不足都返回不可用，绝不"猜一个位置"发出去。
 // ============================================================
-import { messageContent, messageFingerprint } from './fingerprint.mjs';
+import { messageContent, messageFingerprint } from './fingerprint-v2.mjs';
 
 // staleArchivedAt：过期归档。这些待答的目标消息早就不在页面窗口里，映射证据永远
 // 拿不到，留着只会把重试额度耗光、把整条会话拖进"人工核对，六小时后再试"

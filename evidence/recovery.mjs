@@ -10,7 +10,7 @@
 // 任何一条不成立就返回 null / 空数组 —— 宁可把消息留在待答清单里让人看，
 // 也不重发一条可能已经发出去的消息。
 // ============================================================
-import { messageFingerprint } from './fingerprint.mjs';
+import { messageFingerprint } from './fingerprint-v2.mjs';
 import { matchesAuthorizedContact } from './authorization.mjs';
 import { contentOf } from './unanswered-ledger.mjs';
 

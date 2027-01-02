@@ -86,25 +86,40 @@ function messageTimeLabel(message) {
 // 原来的判定不看发送方，把自己刚分享出去的卡片也算成「对方分享、我没有画面采样」，
 // 于是模型被要求只能说看到封面——它三十秒前才描述过那条片子，转口就说不认识。
 // 返回本轮要拼进提示词的证据边界；没有任何需要提醒的卡片时返回空串。
+export function hasSharedVideoFrames(items) {
+  return items.some(o=>o.sharedWork?.videoId && o.understandingScope?.includes('video-sampling') &&
+    o.frames?.some(f=>f.videoId===o.sharedWork.videoId));
+}
 export function sharedCardGuard({ messages, mediaObservations = [], ownShareNotes = [] } = {}) {
   const list = Array.isArray(messages) ? messages : [];
-  const observed = new Set((Array.isArray(mediaObservations) ? mediaObservations : [])
+  const observations = Array.isArray(mediaObservations) ? mediaObservations : [];
+  const observed = new Set(observations
     .map(item => item?.sharedWork?.videoId).filter(id => typeof id === 'string' && id));
+  const observedMessages = new Set(observations
+    .filter(item => item?.sharedWork && Array.isArray(item.frames) && item.frames.length)
+    .map(item => item?.messageId).filter(Boolean));
   const knownOwn = new Map();
+  const knownOwnByMessage = new Map();
   for (const note of Array.isArray(ownShareNotes) ? ownShareNotes : []) {
     const videoId = typeof note?.videoId === 'string' ? note.videoId : '';
-    if (!videoId || knownOwn.has(videoId)) continue;
-    knownOwn.set(videoId, typeof note?.reason === 'string' ? note.reason.trim().slice(0, 200) : '');
+    const reason = typeof note?.reason === 'string' ? note.reason.trim().slice(0, 200) : '';
+    if (videoId && !knownOwn.has(videoId)) knownOwn.set(videoId, reason);
+    if (typeof note?.messageId === 'string' && note.messageId) knownOwnByMessage.set(note.messageId, { videoId, reason });
   }
   const incoming = [], own = [], unverifiedOwn = [];
   for (const card of list.filter(item => item?.media?.type === 'shared-work').slice(-3)) {
     const videoId = typeof card.media.videoId === 'string' ? card.media.videoId : '';
-    if (!videoId || observed.has(videoId) || card.media.summary) continue;
+    if (videoId && (observed.has(videoId) || card.media.summary)) continue;
+    if (!videoId && (card.media.summary || observedMessages.has(card.id))) continue;
     if (card.sender === 'outgoing') {
-      if (knownOwn.has(videoId)) {
-        if (!own.some(item => item.videoId === videoId)) own.push({ videoId, reason: knownOwn.get(videoId) });
-      } else if (!unverifiedOwn.includes(videoId)) unverifiedOwn.push(videoId);
-    } else if (!incoming.includes(videoId)) incoming.push(videoId);
+      // 2026-12-22：自己刚转发出去的卡片可能没有 videoId（只有作者/封面），账本证据按 messageId 对上。
+      const known = videoId ? (knownOwn.has(videoId) ? { videoId, reason: knownOwn.get(videoId) } : null) : (knownOwnByMessage.get(card.id) || null);
+      if (known) {
+        const key = videoId || known.videoId || card.id;
+        const display = videoId || (card.media.author ? `作者 ${card.media.author} 的作品` : '刚才分享的作品');
+        if (!own.some(item => item.videoId === key)) own.push({ videoId: key, display, reason: known.reason || '' });
+      } else if (videoId && !unverifiedOwn.includes(videoId)) unverifiedOwn.push(videoId);
+    } else if (videoId && !incoming.includes(videoId)) incoming.push(videoId);
   }
   const parts = [];
   if (incoming.length) parts.push('【画面证据边界】本轮对这几个分享作品只有封面和标题，没有视频画面：' + incoming.join('、') + '。就着封面、标题、作者自然聊（画面上有什么、标题哪句有意思、像不像对方会喜欢的），不要说“没看到/没看清/只看到封面”这类话，也不要描述视频里的情节、台词或声音。对方追问细节时，把话落在封面和标题上，或者问对方哪一段最有意思。');
@@ -113,7 +128,7 @@ export function sharedCardGuard({ messages, mediaObservations = [], ownShareNote
     parts.push('【评论分享卡片】带 comment 字段的卡片是“分享 @某人 的评论”：comment.text 是评论原话、comment.author 是评论者，title 是来源视频标题。可以顺着评论原话接话（比如接它的梗或吐槽），但评论不是视频画面证据，不要编造视频里的情节、台词或声音。');
   }
   if (own.length) {
-    const described = own.map(item => item.reason ? `${item.videoId}（你当时挑它的理由是：${item.reason}）` : item.videoId).join('；');
+    const described = own.map(item => `${item.display || item.videoId}${item.reason ? `（你当时挑它的理由是：${item.reason}）` : ''}`).join('；');
     parts.push('【自己分享的作品】下面这些是你自己刚分享给对方的，分享前看过画面，可以自然说明它是什么，不要提“只看到封面/没看清”这类话、也不要反问对方讲了什么：' + described + '。但只讲你当时真注意到的，不要补编没看到的细节。');
   }
   if (unverifiedOwn.length) parts.push('【本账号发出的分享】这几个分享作品是从本账号发出去的，但不是你本轮挑的，你手上只有封面和标题：' + unverifiedOwn.join('、') + '。就着封面或标题自然聊，不要描述视频里的具体内容，也不要说自己没看到、没看清。');
@@ -127,7 +142,18 @@ const PROACTIVE_GUIDANCE = buildProactiveGuidance();
 // 没有自己的观看记录，只能从对话里抓，谁说的都记到自己头上。这条常驻。
 const WATCH_HONESTY = '\n\n说到「我今天看了/刷到什么」时：只能依据上下文里的【本机观看记录】，那是真实记录；没有记录就说今天没怎么刷，不要编，也不要每次都说同一条。对方发给你的视频是对方看到的，不能算成你自己刷到的。';
 
-const PROMPT = buildChatPrompt() + '\n\n' + buildUncertaintyRule() + WATCH_HONESTY;
+// 2026-12-24（用户007会话）：模型把随口编的「想画只像素小鱼，手一抖画歪了」当成真实经历，
+// 对方要看时又反说「我还没给你画过、是不是记岔啦」，还把上下文里「未识别的消息附件」的占位当成小鱼图。
+// 这里在既有 PROMPT 末尾追加硬规则，覆盖回复、补答与主动问候；不改测试冻结的 behavior.json/buildChatPrompt。
+export const IMAGINATION_GUARD = [
+  '【自己说过的话要认账（硬规则）】',
+  '1. 不编造自己做过的事：没真的画图、拍照、录视频、发文件、出门、吃东西，就不要说“我画了/我拍了/我刚发了/我刚去了/我刚吃了”，也不要把想象、比喻、玩笑或小剧场当成真实经历来讲。主动找话头时，用真实的当下、真实看过的内容或直接关心对方，不拿不存在的作品或经历当开场。',
+  '2. 之前话里提到的“画了什么、做了什么、发了什么”如果只是随口形容或逗对方，对方追问、想看时先认账：直说“那是我随口一说/逗你的，其实没真画、也没发”，不要改口说对方记岔了，也不要继续假装那东西存在。',
+  '3. 上下文里的“未识别的消息附件”“unknown”只是平台读不出内容的占位，不代表真有一张图或视频。不要对用户说“附件显示未识别/没收到画面/图没显示出来”，也不要把对方随手发的表情包当成让你看的图；对方只发表情或问“能看看吗”时，按你们正在聊的话自然接住。',
+  '4. 只有真实观看记录、工具结果或消息里明确可见的标题、评论原话才算你确认过的内容；没看过就直说没看到，不脑补细节。',
+].join('\n');
+
+const PROMPT = buildChatPrompt() + '\n\n' + buildUncertaintyRule() + WATCH_HONESTY + '\n\n' + IMAGINATION_GUARD;
 
 // 2026-12-03：消息已带日期前缀，这里把「旧话只能当回忆」的判定规则交给模型。
 const TIME_GUARD = '\n\n【时间判定（很重要）】每条消息开头可能带日期标记：[今天 19:51] 是今天刚说的，[12-02 21:14] 这类是更早的历史。只有「今天」或不带标记的消息才算刚发生、正在发生的事。旧日期的消息可以自然提起（“上次你说过……”），但绝不能当成今天发生的事，也不能拿昨天的吃喝、行程、心情去接今天的新消息，除非对方今天先提。看时间再开口，隔天的旧话只说成回忆，不说成近况。这些日期标记和具体时刻只是给你判断用的：回复正文里绝对不要写 [今天 21:04] 这类标记，也不要复述几点几分、今天是几号。';
@@ -512,7 +538,7 @@ export class ChatAgent {
     // 2026-11-21：抖音引用回复——被引用的是旧消息，先对上它再回答当前正文。
     const hasReference = messages.some(item => item.reference?.text);
     const referenceGuard = hasReference ? '\n\n【引用消息】这轮消息里带 reference 字段的是对方引用（回复）的旧消息，正文才是新说的。先读懂 reference 指的那句话，再结合正文回应；不要把两者混成一句，也不要答非所问。' : '';
-    const evidenceGuard = sharedCardGuard({ messages, mediaObservations, ownShareNotes });
+    const evidenceGuard = sharedCardGuard({ messages, mediaObservations, ownShareNotes }) + (hasSharedVideoFrames(mediaObservations)?'\n已附上分享作品的实际采样画面。先回应一个具体可见的动作或场景。不要只汇报帧数、让对方重述视频或猜测音频。':'');
     // 2026-12-01：补答——上一条自己回的「只看到封面」之后，回到同一件事上补一句。
     const followUpGuardText = followUp && typeof followUp === 'object' ? followUpGuard({ dudText: followUp.dudText, question: followUp.question }) : '';
     // 2026-11-22：对方在上一条回复之后连发多条时，要整体读懂再回，不能只接最后一句。
@@ -523,7 +549,7 @@ export class ChatAgent {
     const pendingGuard = pendingCount > 1 ? '\n\n【连续消息】对方在你上一条回复之后连续发了 ' + pendingCount + ' 条消息。这几条要一起读懂再回：主线可能分散在前后，前面铺背景、后面补充或追问。不要只回应最后一条，也不要逐条机械复述。' : '';
     // 2026-12-14：这一轮的图是"话题"还是"语气"，只看对方原话有没有指向图。
     // 只发表情、表情陪在一句话边上、文字自成一句，都算陪衬：图看得到，但不许把它抬成话题。
-    const mediaFocus=mediaFocusOf(messages);
+    const mediaFocus=hasSharedVideoFrames(mediaObservations)?'subject':mediaFocusOf(messages);
     const parts=[]; let imageParts=0;
     for(const observation of mediaObservations) {
       const message=messages.find(message=>message.id===observation.messageId&&(message.sender==='incoming'||observation.origin==='quoted-reference'));

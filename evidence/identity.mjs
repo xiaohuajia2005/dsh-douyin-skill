@@ -2,19 +2,43 @@
 // 逻辑一字未改，包根同名文件退化成门面 re-export。搬家的唯一理由是分层：
 // 这一层是证据对账壁垒，必须零浏览器依赖，才能被离线测试完整覆盖。
 import { createHash } from 'node:crypto';
-import { messageFingerprint } from './fingerprint.mjs';
+import { messageFingerprint, messageContentEqual } from './fingerprint-v2.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const reliableOrder = row => Number.isSafeInteger(row.order) && row.order >= 0;
 const nativeId = row => typeof row.nativeId === 'string' && row.nativeId.length > 0 ? row.nativeId : null;
 const unsettledOutgoing = row => (row.sender || row.direction) === 'outgoing' && (row.serverConfirmed === false || row.pending === true || row.failed === true);
-const sameMessage = (left, right) => nativeId(left) || nativeId(right)
-  ? Boolean(nativeId(left) && nativeId(right) && nativeId(left) === nativeId(right)) : left.signature === right.signature;
+// 表情/图片的严格指纹不包含图片地址（地址异步加载且带签名），所以两个不同表情会得到相同 signature。
+// 认窗口重叠时补一层资源路径比对：两侧都拿到地址且路径不同，就是不同消息，不能算同一条。
+// 只有一侧拿到地址（还在加载）时不否定相同，避免刚渲染的图片把重叠打断。
+const stableMediaRef = row => {
+  const media = row?.media;
+  if (!media || (media.type !== 'emoji' && media.type !== 'image')) return null;
+  const paths = (media.images || []).map(item => item?.src).filter(Boolean).map(src => {
+    try { return new URL(src, 'https://www.douyin.com').pathname; } catch { return String(src); }
+  });
+  return paths.length ? paths.join('|') : null;
+};
+const sameMessage = (left, right, { allowNativeAppear = false } = {}) => {
+  const leftNative = nativeId(left), rightNative = nativeId(right);
+  if (leftNative && rightNative) return leftNative === rightNative;
+  if (leftNative || rightNative) {
+    // 新到的图片/表情刚渲染时可能还没有原生 DOM ID，加载完成后才补上 ID。
+    // 只在「较早一侧（left）是图片/表情且没有原生 ID、较新一侧（right）已有原生 ID」时
+    // 允许退回内容比对，保留这条消息原来的 ID；反向不豁免，避免把新图认成旧图。
+    const mediaAppeared = allowNativeAppear && !leftNative && rightNative
+      && ['image', 'emoji'].includes(left?.media?.type) && left.media.type === right?.media?.type;
+    if (!mediaAppeared) return false;
+  }
+  if (!(left.signature === right.signature || messageContentEqual(left, right))) return false;
+  const leftRef = stableMediaRef(left), rightRef = stableMediaRef(right);
+  return !(leftRef && rightRef && leftRef !== rightRef);
+};
 
-function occurrences(window, sequence) {
+function occurrences(window, sequence, options) {
   const found = [];
   for (let start = 0; start + sequence.length <= window.length; start += 1) {
-    if (sequence.every((row, offset) => sameMessage(row, window[start + offset]))) found.push(start);
+    if (sequence.every((row, offset) => sameMessage(row, window[start + offset], options))) found.push(start);
   }
   return found;
 }
@@ -23,9 +47,13 @@ function relativeOverlap(previous, current) {
   // 只有上一窗口末尾仍在当前窗口，并且连续重叠位置唯一，才有可靠新增边界。
   for (let count = Math.min(previous.length, current.length); count > 0; count -= 1) {
     const previousStart = previous.length - count, suffix = previous.slice(previousStart);
-    const positions = occurrences(current, suffix);
+    const positions = occurrences(current, suffix, { allowNativeAppear: true });
     if (!positions.length) continue;
-    if (positions.length !== 1 || occurrences(previous, suffix).length !== 1) return null;
+    const inPrevious = [];
+    for (let start = 0; start + count <= previous.length; start += 1) {
+      if (suffix.every((row, offset) => sameMessage(previous[start + offset], row, { allowNativeAppear: true }))) inPrevious.push(start);
+    }
+    if (positions.length !== 1 || inPrevious.length !== 1) return null;
     return { previousStart, currentStart: positions[0], count, end: positions[0] + count - 1 };
   }
   return null;
@@ -50,6 +78,7 @@ export class MessageIdentityTracker {
   constructor() {
     this.windows = new Map(); this.known = new Map(); this.frontiers = new Map(); this.unverifiedBaselines = new Map();
     this.snapshots = new Map(); this.nativeIds = new Map(); this.counters = new Map(); this.modes = new Map(); this.emptyBaselines = new Map(); this.latestWindows = new Map();
+    this.latestVerifiedReads = new Map(); this.realignCandidates = new Map();
   }
   identify(conversationId, rows) {
     if (!Array.isArray(rows)) throw new TypeError('消息窗口须为数组。');
@@ -67,7 +96,7 @@ export class MessageIdentityTracker {
     const initialized = this.windows.has(conversationId) && !modeChanged;
     const previous = initialized ? this.windows.get(conversationId) : [];
     if (!this.windows.has(conversationId)) this.emptyBaselines.set(conversationId, current.length === 0);
-    if (modeChanged) { this.known.delete(conversationId); this.frontiers.delete(conversationId); this.snapshots.delete(conversationId); this.latestWindows.delete(conversationId); this.unverifiedBaselines.delete(conversationId); this.emptyBaselines.set(conversationId, false); }
+    if (modeChanged) { this.known.delete(conversationId); this.frontiers.delete(conversationId); this.snapshots.delete(conversationId); this.latestWindows.delete(conversationId); this.unverifiedBaselines.delete(conversationId); this.latestVerifiedReads.delete(conversationId); this.realignCandidates.delete(conversationId); this.emptyBaselines.set(conversationId, false); }
     const identified = mode === 'relative'
       ? this.identifyRelative(conversationId, current, previous, initialized)
       : this.identifyAbsolute(conversationId, current, previous, initialized);
@@ -114,9 +143,18 @@ export class MessageIdentityTracker {
     if (!latestVerified && current.length && (!initialized || !previous.length && this.emptyBaselines.get(conversationId))) this.unverifiedBaselines.set(conversationId, { signature: windowSignature(current), verifiedSamples: 0 });
     const trustedOverlap = initialized && trusted.length ? relativeOverlap(trusted, current) : null;
     const previousOverlap = initialized && previous.length ? relativeOverlap(previous, current) : null;
-    const matched = new Map(), overlap = trustedOverlap ?? previousOverlap;
+    // 2026-12-30：可信锚点滑出页面只渲染的一小段窗口后，trustedOverlap 永远为 null，
+    // 旧逻辑只认它续锚，于是 after-trust 的新消息全被判 ambiguous-new → 暂停 → 只能等 10 分钟补答。
+    // 上一轮若也核实过最新端，它与当前窗口的重叠就是同一条可信链，可以继续用它判新尾巴并推进锚点。
+    const previousVerified = this.latestVerifiedReads.get(conversationId) === true;
+    const chainOverlap = previousOverlap && previousVerified ? previousOverlap : null;
+    let overlap = trustedOverlap ?? previousOverlap, reference = trustedOverlap ? trusted : previous;
+    let verifiedOverlap = trustedOverlap ?? chainOverlap;
+    if (chainOverlap && (!trustedOverlap || chainOverlap.end > trustedOverlap.end)) {
+      overlap = chainOverlap; reference = previous; verifiedOverlap = chainOverlap;
+    }
+    const matched = new Map();
     if (overlap) {
-      const reference = trustedOverlap ? trusted : previous;
       for (let offset = 0; offset < overlap.count; offset += 1) matched.set(overlap.currentStart + offset, reference[overlap.previousStart + offset]);
       // 重叠之前的消息可能是补载历史，只在前后两边均唯一时回用旧ID。
       let oldCursor = 0;
@@ -146,15 +184,28 @@ export class MessageIdentityTracker {
       else if (old || knownNative) classification = 'known-old-window';
       else if (!previous.length) classification = emptyFirst && (nativeId(row) || reliableOrder(row)) ? 'new-tail' : 'ambiguous-new';
       else if (overlap && index < overlap.currentStart) classification = 'old-history';
-      else if (trustedOverlap && latestVerified && index > trustedOverlap.end && (nativeId(row) || reliableOrder(row))) classification = 'new-tail';
+      else if (verifiedOverlap && latestVerified && index > verifiedOverlap.end && (nativeId(row) || reliableOrder(row))) classification = 'new-tail';
       else classification = 'ambiguous-new';
       return this.result(row, id, classification, nativeId(row) ? 'dom-message-id' : 'chronological-window-overlap');
     });
     // 陌生历史窗口不能替换此前可信的最新锚点，即使调用方误标了latestEndVerified。
     const trustedPrefix=identified.slice();
     while(trustedPrefix.length&&unsettledOutgoing(trustedPrefix.at(-1)))trustedPrefix.pop();
-    if (latestVerified && trustedPrefix.length && (nativeId(trustedPrefix.at(-1)) || reliableOrder(trustedPrefix.at(-1)))
-      && (!initialized || emptyFirst || trustedOverlap)) this.latestWindows.set(conversationId, trustedPrefix);
+    const trustableTail = latestVerified && trustedPrefix.length && (nativeId(trustedPrefix.at(-1)) || reliableOrder(trustedPrefix.at(-1)));
+    if (trustableTail && (!initialized || emptyFirst || trustedOverlap || chainOverlap)) {
+      this.latestWindows.set(conversationId, trustedPrefix);
+      this.realignCandidates.delete(conversationId);
+    } else if (trustableTail && !overlap) {
+      // 锚点和上一窗口都完全对不上（例：窗口一次跳过了整段历史）：连续两次读到同一个
+      // 已核实最新端的稳定窗口后才重建锚点；当前轮照旧不授予新消息资格，宁可等下一条。
+      const signature = windowSignature(trustedPrefix);
+      const candidate = this.realignCandidates.get(conversationId);
+      const samples = candidate && candidate.signature === signature ? candidate.samples + 1 : 1;
+      this.realignCandidates.set(conversationId, { signature, samples });
+      if (samples >= 2) this.latestWindows.set(conversationId, trustedPrefix);
+    } else if (overlap && this.realignCandidates.has(conversationId)) {
+      this.realignCandidates.delete(conversationId);
+    }
     const provisional = this.unverifiedBaselines.get(conversationId);
     if (provisional && !this.latestWindows.has(conversationId)) {
       const safeDirection = row => ['incoming', 'outgoing'].includes(row.sender || row.direction) && !(row.sender && row.direction && row.sender !== row.direction);
@@ -164,6 +215,7 @@ export class MessageIdentityTracker {
       if (provisional.verifiedSamples >= 2 && trustedPrefix.length) this.latestWindows.set(conversationId, trustedPrefix);
     }
     if (this.latestWindows.has(conversationId)) this.unverifiedBaselines.delete(conversationId);
+    this.latestVerifiedReads.set(conversationId, latestVerified && trustedPrefix.length > 0);
     return identified;
   }
   identifyAbsolute(conversationId, current, previous, initialized) {

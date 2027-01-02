@@ -1,7 +1,5 @@
-import fs from 'node:fs';
-import { startWatchdog } from './watchdog.mjs';
-import { dispatchAlerts, readAlertConfig } from './watchdog-alerts.mjs';
 import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=21';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
@@ -9,11 +7,13 @@ import { createNativeWatchDecision } from './native-watch-decision.mjs';
 import { prepareVideoFrames } from './video-storyboard.mjs';
 import { createNativeSparkGreeting } from './native-spark-greeting.mjs?v=10';
 import { bindNativePersonaContext } from './native-persona-context.mjs';
-import { createNativeSettingsRoute } from './native-settings.mjs?v=22';
+import { createNativeSettingsRoute } from './native-settings.mjs?v=23';
 import { NativeModelSettings } from './native-model-settings.mjs?v=10';
 import { bindNativeSettingsRoutes } from './native-settings-transport.mjs?v=18';
 import { randomUUID } from 'node:crypto';
 import { ScheduledWatch } from './scheduled-watch.mjs';
+import { startWatchdog } from './watchdog.mjs?v=3';
+import { dispatchAlerts, pickAlertAgent, readAlertConfig } from './watchdog-alerts.mjs?v=2';
 import { FriendInteractions } from './friend-interactions.mjs';
 import { ReplyDaemon } from './reply-daemon.mjs';
 import { UsageLedger } from './usage-ledger.mjs?v=2';
@@ -229,7 +229,7 @@ export async function apply(ctx, config = {}) {
   const getController = () => {
     if (disposed) throw new Error('抖音插件已卸载。');
     // 调度器复用延迟创建的控制器；只有实际观看或已许可回复需要浏览器。
-    controllerPromise ??= import('./core.mjs?v=35')
+    controllerPromise ??= import('./core.mjs?v=48')
       .then(({ BrowserController }) => (controllerRef = new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona })))
       .catch((error) => { controllerPromise = undefined; controllerRef = null; throw error; });
     return controllerPromise;
@@ -241,7 +241,7 @@ export async function apply(ctx, config = {}) {
     return sharedPersona;
   }});
   const getWatch=async(exec,starting)=>{
-    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=21')]).then(async ([controller,{AutonomousWatch}])=>{
+    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=23')]).then(async ([controller,{AutonomousWatch}])=>{
       if(starting) sharedPersona.initialize({importLegacy:false});
       const route=exec.agent?.session?.requestHeader?.()?.config ?? exec.agent?.options ?? {};
       return new AutonomousWatch({controller,videoLimits:controller.limits(),personaMemory:sharedPersona,commentService:await controller.getComments(),reportService:await controller.getReport(),source:'dsh',config:{apiKey:'',baseUrl:'https://api.deepseek.com',model:route.model||'deepseek-flash'},...(starting?{decisionProvider:createNativeWatchDecision({llm:optionalService(ctx,'llm'),attachments:optionalService(ctx,'attachments'),agent:exec.agent})}:{})});
@@ -289,8 +289,8 @@ export async function apply(ctx, config = {}) {
   const definitions = createNativeToolDefinitions({ ctx, getController, getWatch, getSpark, getDiagnostics, attachPersona:personaBinding.attach });
   const disposers = [];
   const launchLifetime = new AbortController();
-  let watchdogHandle;
   let commandFiber, settingsFiber, cleanupPromise, cleanupFailed = false;
+  let watchdogHandle = null;
   const teardown = () => cleanupPromise ??= (async () => {
     disposed = true;
     // 先把此刻的退出码记下来。宿主关闭收尾那句 process.exit() 不带参数，会沿用 process.exitCode。
@@ -309,10 +309,10 @@ export async function apply(ctx, config = {}) {
     // 收尾绝不抛错：宿主那边 dispose 一旦 reject，退出码会变成 1，
     // Electron 外壳就把它当「后端异常退出」弹窗，看起来和卡死一样。宁可只打一行日志。
     try {
-      await shutdown.step('plugin.watchdog', () => watchdogHandle?.stop?.(), 200);
       await shutdown.step('plugin.reply-daemon', () => replyDaemon.close(), 400);
       await shutdown.step('plugin.friends', () => friendInteractions.close(), 600);
       await shutdown.step('plugin.watch-schedule', () => watchSchedule.close(), 500);
+      await shutdown.step('plugin.watchdog', () => watchdogHandle?.stop?.(), 200);
       // abort 的监听方是同步跑的，谁在里面抛一下就会把这个 await 链带崩，单独兜住。
       try { launchLifetime.abort(new Error('抖音打开命令已卸载。')); } catch (error) { console.warn('[douyin] 中止打开命令时出错：', error?.message || String(error)); }
       await shutdown.step('plugin.command', () => commandFiber?.dispose(), 300);

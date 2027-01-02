@@ -25,7 +25,7 @@ const contact = (id, extra = {}) => ({
 });
 // 现场那五个会话的形态：被暂停，但 autoBacklog 还挂着重试额度，所以仍在许可会话里参与检查。
 const pausedWithBacklog = (id, reason, extra = {}) => contact(id, {
-  status: 'paused', reason, lastCheckedAt: iso(-200_000),
+  status: 'paused', reason, lastCheckedAt: iso(-800_000),
   recovery: { pendingManualCount: 0, requiresUserAction: false, autoPendingCount: 20, autoRetryCount: 20 },
   ...extra,
 });
@@ -49,13 +49,16 @@ test('P1 水位新鲜时照旧在线，页面上还是那句等待消息', () =>
   assert.equal(presence.reason, '正在检查许可好友与群聊的新消息。');
 });
 
-test('P2 水位过期但没有报错：维持"消息检查延迟"', () => {
-  
-  // 只有一个许可会话时阈值是 180 秒（(60 秒全扫 + 12 秒余量) × 2.5），取 200 秒一定过期。
-  const presence = run({ contacts: [contact('conv:a', { lastCheckedAt: iso(-200_000) })] });
-  assert.equal(presence.online, false);
-  assert.equal(presence.label, '消息检查延迟');
-  assert.equal(presence.reason, '尚未及时完成许可会话检查，暂不能确认在线。');
+test('P2 安静会话等下一轮补读（200 秒）算正常；超过 10 分钟补读周期 + 余量才报延迟', () => {
+  // 2026-12-21 A 方向：安静会话靠每 10 分钟一次的 catchUpDue 复查，单会话 200 秒未轮到是正常的。
+  const waiting = run({ contacts: [contact('conv:a', { lastCheckedAt: iso(-200_000) })] });
+  assert.equal(waiting.online, true);
+  assert.equal(waiting.label, '在线 · 等待消息');
+  // 12 分钟（> 10 分钟 catchUp + 2 分钟余量）都没有任何成功读取，才维持"消息检查延迟"。
+  const stale = run({ contacts: [contact('conv:a', { lastCheckedAt: iso(-800_000) })] });
+  assert.equal(stale.online, false);
+  assert.equal(stale.label, '消息检查延迟');
+  assert.equal(stale.reason, '尚未及时完成许可会话检查，暂不能确认在线。');
 });
 
 test('P3 水位过期且最近一次暂停是代码级异常：报出错并把原因带出来', () => {
@@ -116,20 +119,48 @@ test('P8 现场那个 132 秒：一轮末尾才轮到的会话不算停摆', () 
   assert.equal(presence.label, '在线 · 等待消息');
 });
 
-test('P9 但整轮真的停住时仍要报：五个会话都旧到 310 秒就不算在线', () => {
-  // 阈值是 300 秒（(60 秒全扫 + 5×12 秒) × 2.5）。放进来的容忍不能把故障也一起放过去。
-  const contacts = ['a', 'b', 'c', 'd', 'e'].map(id => contact(`conv:${id}`, { lastCheckedAt: iso(-310_000) }));
+test('P9 但整轮真的停住时仍要报：五个会话都旧到 13 分钟就不算在线', () => {
+  // 2026-12-21 A 方向：最近一次成功读取超过 catchUp 周期 + 2 分钟余量（720 秒）才算停摆。
+  const contacts = ['a', 'b', 'c', 'd', 'e'].map(id => contact(`conv:${id}`, { lastCheckedAt: iso(-800_000) }));
   const presence = run({ contacts });
   assert.equal(presence.online, false);
   assert.equal(presence.label, '消息检查延迟');
 });
 
-test('P10 只有一个会话被漏掉也算异常：最新那个还新鲜，老的那个 400 秒没动', () => {
-  const contacts = [
+test('P10 只有一个会话被长期漏掉仍算异常：3 个会话时 400 秒在轮转内，23 分钟后才报', () => {
+  // 3 个会话的轮转周期 = 10 分钟 × ceil(3/2) = 20 分钟，+ 2 分钟余量 = 22 分钟。
+  const normal = run({ contacts: [
     contact('conv:a', { lastCheckedAt: iso(-5_000) }),
     contact('conv:b', { lastCheckedAt: iso(-400_000) }),
     contact('conv:c', { lastCheckedAt: iso(-4_000) }),
-  ];
+  ] });
+  assert.equal(normal.online, true, '400 秒还在 3 个会话的正常轮转周期内');
+  const missed = run({ contacts: [
+    contact('conv:a', { lastCheckedAt: iso(-5_000) }),
+    contact('conv:b', { lastCheckedAt: iso(-1_400_000) }),
+    contact('conv:c', { lastCheckedAt: iso(-4_000) }),
+  ] });
+  assert.equal(missed.online, false, '单条会话超过轮转周期 + 余量还没轮到要看得见');
+  assert.equal(missed.label, '消息检查延迟');
+});
+
+test('P12 现场复现：6 位好友中安静的几位 10–20 分钟未轮到，不应报延迟', () => {
+  const ages = [-619_000, -2_000, -20_000, -16_000, -1_215_000, -1_225_000];
+  const contacts = ages.map((age, index) => contact(`conv:${index}`, { lastCheckedAt: iso(age) }));
+  const presence = run({ contacts });
+  assert.equal(presence.online, true, '6 个会话轮转周期 30 分钟，20 分钟的安静会话是正常的');
+  assert.equal(presence.label, '在线 · 等待消息');
+});
+
+test('P13 6 个会话但整整 13 分钟没有任何成功读取 → 仍然报消息检查延迟', () => {
+  const contacts = ['a', 'b', 'c', 'd', 'e', 'f'].map(id => contact(`conv:${id}`, { lastCheckedAt: iso(-800_000) }));
+  const presence = run({ contacts });
+  assert.equal(presence.online, false);
+  assert.equal(presence.label, '消息检查延迟');
+});
+
+test('P14 6 个会话里有一条超过轮转 + 余量（33 分钟）还没轮到 → 报消息检查延迟', () => {
+  const contacts = ['a', 'b', 'c', 'd', 'e', 'f'].map((id, index) => contact(`conv:${id}`, { lastCheckedAt: iso(index === 0 ? -2_000_000 : -5_000) }));
   const presence = run({ contacts });
   assert.equal(presence.online, false, '单条会话被长期漏掉要看得见');
   assert.equal(presence.label, '消息检查延迟');

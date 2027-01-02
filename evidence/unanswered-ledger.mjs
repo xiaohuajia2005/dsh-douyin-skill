@@ -15,7 +15,7 @@
 // 全部纯函数，零文件与浏览器依赖，可离线全量测试。
 // ============================================================
 import { createHash } from 'node:crypto';
-import { messageFingerprint } from './fingerprint.mjs';
+import { messageFingerprint } from './fingerprint-v2.mjs';
 import { isOpenBacklogRecord } from './backlog.mjs';
 
 export const contentOf=messages=>messages.map(message=>({id:message.id,fingerprint:messageFingerprint(message)}));

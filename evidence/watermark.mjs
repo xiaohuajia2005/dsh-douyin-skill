@@ -7,7 +7,7 @@
 //                              锚点丢失 / 内容改动 / 未经核实的尾部一律拒绝。
 // 拒绝比误发便宜：这里返回 matches:false 只是"这次不发"。
 // ============================================================
-import { messageContent } from './fingerprint.mjs';
+import { messageContent } from './fingerprint-v2.mjs';
 
 export function messageWatermark(messages, evidence = {}) {
   const source = evidence.dayEvidence ?? evidence;

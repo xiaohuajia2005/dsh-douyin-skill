@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SKIP_DIRS = new Set(['node_modules', '.git', 'state', 'memory', 'control', 'coverage']);
+// 本机运行时（已列入 .gitignore，不入库）：Python 虚拟环境、Whisper 模型、ffmpeg 可执行文件。
+const SKIP_PATHS = new Set([join('media', '.venv'), join('media', '.models'), join('media', 'bin')]);
 const SOURCE_EXT = /\.(?:mjs|cjs|js|json|py|yml|yaml|txt|md)$/;
 const SELF = relative(ROOT, fileURLToPath(import.meta.url));
 
@@ -17,6 +19,7 @@ function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
     if (SKIP_DIRS.has(name)) continue;
     const full = join(dir, name), info = statSync(full);
+    if (SKIP_PATHS.has(relative(ROOT, full))) continue;
     if (info.isDirectory()) walk(full, out);
     else if (SOURCE_EXT.test(name)) out.push(full);
   }

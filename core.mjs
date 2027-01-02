@@ -499,6 +499,40 @@ export class BrowserController {
   pauseForLimits() {
     return this.pauseInFlight ??= this.pauseForLimitsOnce().finally(() => { this.pauseInFlight = null; });
   }
+  // 2026-12-20：观看结束后把专用页面带回消息页。只做「回首页 → 点一次消息入口 → 等对话框可见」，
+  // 找不到入口或对话框没出来就放弃并返回原因，不猜选择器、不点别的按钮、不碰登录/验证弹窗。
+  async restoreChatPage() {
+    try {
+      const connection = this.browser?.isConnected?.() ? this.browser : null;
+      const contexts = connection?.contexts?.() ?? [];
+      const page = (this.page && !this.page.isClosed() ? this.page : null)
+        ?? contexts[0]?.pages().find(candidate => !candidate.isClosed() && /^https:\/\/(www\.)?douyin\.com/.test(candidate.url()));
+      if (!page || page.isClosed()) return { ok: false, reason: 'no-page' };
+      const info = await page.evaluate(() => {
+        const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+        const dialog = document.querySelector('[data-e2e="im-dialog"]');
+        const captcha = [...document.querySelectorAll('#captcha_container,[id^="captcha_container"],[data-e2e="captcha-container"]')].some(visible);
+        const verified = [...document.querySelectorAll('[data-e2e="verify-bar"],.captcha_verify_container')].some(visible);
+        return { origin: location.origin, dialogVisible: Boolean(dialog && visible(dialog)), captcha, verified };
+      }).catch(() => null);
+      if (!info) return { ok: false, reason: 'page-unreadable' };
+      if (info.origin !== 'https://www.douyin.com') return { ok: false, reason: 'not-douyin' };
+      if (info.captcha || info.verified) return { ok: false, reason: 'verification-required' };
+      if (info.dialogVisible) return { ok: true, already: true };
+      await page.goto('https://www.douyin.com/?recommend=1', { waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {});
+      await page.waitForTimeout(600);
+      const entry = page.locator('[data-e2e="im-entry"]').first();
+      if (await entry.count() !== 1) return { ok: false, reason: 'no-entry' };
+      await entry.click({ timeout: 3_000 }).catch(() => {});
+      await page.locator('[data-e2e="im-dialog"]').first().waitFor({ state: 'visible', timeout: 6_000 }).catch(() => {});
+      const visible = await page.locator('[data-e2e="im-dialog"]').first().isVisible().catch(() => false);
+      if (!visible) return { ok: false, reason: 'dialog-not-visible' };
+      await page.evaluate(() => { for (const video of document.querySelectorAll('video')) { if (!video.closest('[data-e2e="im-dialog"]')) { try { HTMLMediaElement.prototype.pause.call(video); } catch {} } } }).catch(() => {});
+      return { ok: true, already: false };
+    } catch (error) {
+      return { ok: false, reason: String(error?.message || error).slice(0, 160) };
+    }
+  }
   async pauseForLimitsOnce() {
     if (!['api','dsh'].includes(this.source)) return { paused:0, existingPage:false };
     let accountingError;
@@ -530,7 +564,7 @@ export class BrowserController {
   }
   store() { return this.memory ??= new MemoryStore(resolveRuntimePaths().memoryDbPath); }
   async observeSharedWork(input) {
-    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=21');
+    const { AutonomousWatch } = await import('./autonomous-watch.mjs?v=23');
     const release = await lock('chat-shared-video', input.signal, this.controlDirectory);
     try {
       return await observeChatSharedWork({ ...input, videoLimits: this.limits(),
@@ -547,7 +581,7 @@ export class BrowserController {
     return this.personaMemory;
   }
   getChatService() {
-    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=26'),import('./chat-service.mjs?v=46'),import('./usage-ledger.mjs?v=2')])
+    this.chatPromise??=Promise.all([import('./chat-browser.mjs?v=32'),import('./chat-service.mjs?v=56'),import('./usage-ledger.mjs?v=2')])
       .then(([{ChatBrowser},{ChatService},{UsageLedger}])=>{const stateDir=this.limits().stateDir,source=this.source==='dsh'?'dsh':'api';const service=new ChatService({stateDir,browser:new ChatBrowser({source:source==='dsh'?'dsh-chat':'api-chat'}),onPrepared:options=>this.releaseIdlePreparePage(options),observeSharedWork:input=>this.observeSharedWork(input),videoLimits:this.limits()});service.agent.personaMemory=this.getPersonaMemory();service.agent.getMemoryStore=()=>this.store();service.agent.usageLedger=new UsageLedger({stateDir});service.agent.source=source;return service;})
       .catch(error=>{this.chatPromise=null;throw error;});
     return this.chatPromise;
@@ -821,7 +855,7 @@ export class BrowserController {
       if (name==='douyin_recall') return this.store().recall({query:args.query??'',limit:args.limit??10});
       if (name==='douyin_persona_status') return this.getPersonaMemory().snapshot();
       if (name==='douyin_watch_status') {
-        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=21');
+        const {AutonomousWatch}=await import('./autonomous-watch.mjs?v=23');
         this.watchStatusReader??=new AutonomousWatch({controller:this,config:{},videoLimits:this.limits(),personaMemory:this.getPersonaMemory(),source:this.source==='dsh'?'dsh':'api',stateDir:this.limits().stateDir});
         return this.watchStatusReader.state();
       }
