@@ -37,26 +37,55 @@ export function shareReasons(ledger, { recipientId } = {}) {
     if (!previous || stamp >= previous.stamp) byVideo.set(videoId, { stamp, reason, messageId: text(item.messageId) || null });
   }
   const out = new Map();
-  for (const [videoId, value] of byVideo) out.set(videoId, { videoId, reason: value.reason, messageId: value.messageId });
+  for (const [videoId, value] of byVideo) out.set(videoId, { videoId, reason: value.reason, messageId: value.messageId, at: value.stamp });
   return out;
 }
 
 // 只返回「本轮上下文里确实存在的那几张自己分享的卡片」，按消息顺序，最多 3 条。
+function messageTime(message) {
+  for (const key of ['timestamp', 'sentAt', 'nativeCreatedAt', 'createdAt']) {
+    const value = Date.parse(message?.[key] || '');
+    if (Number.isFinite(value)) return value;
+  }
+  return NaN;
+}
+
 export function ownShareNotes({ ledger, messages, recipientId } = {}) {
   const reasons = shareReasons(ledger, { recipientId });
   if (!reasons.size) return [];
   const list = Array.isArray(messages) ? messages : [];
   const seen = new Set();
   const notes = [];
+  // 已经有 DOM videoId 的出站卡片先占住对应账本，避免被时间匹配重复认领。
+  const claimed = new Set();
+  for (const message of list) {
+    if (message?.sender !== 'outgoing' || message?.media?.type !== 'shared-work') continue;
+    const id = videoIdOf(message.media.videoId);
+    if (id) claimed.add(id);
+  }
   for (const message of list) {
     if (message?.sender !== 'outgoing') continue;
     if (message?.media?.type !== 'shared-work') continue;
-    const videoId = videoIdOf(message.media.videoId);
-    if (!videoId || seen.has(videoId)) continue;
-    const found = reasons.get(videoId);
-    if (!found) continue;
+    let videoId = videoIdOf(message.media.videoId);
+    let found = videoId ? reasons.get(videoId) : null;
+    // 2026-12-22：原生转发卡片 DOM 上 videoId 为空，只带作者/封面。
+    // 账本里若没回填 messageId（收据核对失败时），用同一收件人、5 分钟内的完成时间就近认领，
+    // 只认本轮上下文里真实存在的那张出站卡片，拿不到就当作没有证据。
+    if (!found && !videoId) {
+      const ts = messageTime(message);
+      let best = null, bestDiff = Infinity;
+      for (const candidate of reasons.values()) {
+        if (claimed.has(candidate.videoId)) continue;
+        if (candidate.messageId && candidate.messageId === message.id) { best = candidate; bestDiff = -1; break; }
+        if (!Number.isFinite(ts) || !Number.isFinite(candidate.at) || candidate.messageId) continue;
+        const diff = Math.abs(candidate.at - ts);
+        if (diff <= 5 * 60_000 && diff < bestDiff) { best = candidate; bestDiff = diff; }
+      }
+      if (best) { found = best; videoId = best.videoId; claimed.add(videoId); }
+    }
+    if (!videoId || !found || seen.has(videoId)) continue;
     seen.add(videoId);
-    notes.push({ videoId, reason: found.reason, messageId: found.messageId });
+    notes.push({ videoId, reason: found.reason, messageId: message.id || found.messageId });
     if (notes.length >= 3) break;
   }
   return notes;

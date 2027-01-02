@@ -96,7 +96,7 @@ export function matchMeme(index, text, limit = 3) {
   if (source.length < MIN_MEME_TERM_LENGTH) return [];
   const hits = [];
   for (const item of Array.isArray(index) ? index : []) {
-    const hit = item.matchers.find(matcher => matcher.regex.test(source));
+    const hit = item.matchers.find(matcher => (/[a-z]/i.test(matcher.term) || source.includes(matcher.term)) && matcher.regex.test(source));
     if (hit) hits.push({ title: item.title, matched: hit.term, weight: [...hit.term].length });
   }
   if (!hits.length) return [];
@@ -142,6 +142,15 @@ export class MemeWiki {
     const index = this.loadIndex();
     if (!index) return [];
     const selected = matchMeme(index, source, limit);
+    if (!selected.length) {
+      // Allow distinctive long phrases and explicit requests without loosening short-word boundaries.
+      for (const item of index) {
+        const hit = item.matchers.find(({term}) => /^[\p{Script=Han}]{3,18}$/u.test(term) &&
+          source.includes(term) && (term.length >= 4 || source.includes(term+'是什么梗') || source.includes('什么是'+term) || source.includes(term+'什么意思') || source.includes(term+'是什么意思') || source.includes('这个'+term+'真的')));
+        if (hit) selected.push({title:item.title,weight:hit.term.length});
+      }
+      selected.sort((a,b)=>b.weight-a.weight).splice(limit);
+    }
     if (!selected.length) return [];
     const db = this.open();
     if (!db) return [];

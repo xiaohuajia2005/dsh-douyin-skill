@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.4.66（2027-01-02 私信图片识别修复：内联 data: 图片资源 + 加载就绪等待 + 消息 ID 稳定）
+
+- **图片消息能读到原始画面。** 2027-01-02 19:06 皖江哈士奇会话发来图片，大肥鱼回「只收到一条空消息」；事件 `message.media_skipped`（image）。实测网页收到的图片是 `data:image/...;base64` 内联资源（实际字节为 WebP，576×864），`captureMessageResource` 只允许 `https://*.douyinpic.com|byteimg.com|douyin.com`，直接抛「图片地址不属于抖音资源域」，只能退回 96×144 缩略截图。现支持从 `data:image/(png|jpeg|gif|webp);base64` 直接取字节并交给 `imageFileType` 按魔数校验，不再要求 CDN 域名；单张 base64 长度上限 11 MB。
+- **等图片解码完再采集。** 图片刚到时的 `<img>` 可能 `complete=false/naturalWidth=0`（`imageReady:false`），旧逻辑立即判「仍在加载」跳过。新增 `conversationWithReadyImage`：在同一页面锁内轮询至多 4 秒，等 `imageReady:true` 后再取资源/截图；列表短暂闪烁时也在预算内重试。
+- **图片加载完成不再把同一条消息换 ID。** `evidence/identity.mjs` 的 `sameMessage` 允许「较早一侧是尚无原生 DOM ID 的图片/表情、较新一侧已补上原生 ID」时退回内容比对（`relativeOverlap` 单向放行 + 反向唯一性校验），加载前后沿用同一 `msg:` ID；反向（旧图已有原生 ID、新图尚在加载）不豁免，避免新图被当成旧图跳过回复。`chat-service.mjs` observeMessage 截图后的复核改用既有的 `messageContentEqual`，图片加载完成不再误报「截图期间指定消息已变化」。缓存戳：chat-browser v32、chat-service v56、message-tracker(identity) v4。
+- **测试**：`tests/identity-window-recovery.test.mjs` 新增 W5（图片待载→已载补原生 ID 后 ID 不变）、W6（旧图有原生 ID、新图待载不混号）；相关 31 项通过。全量 1032 项中 1029 通过，2 项 completeness 定时用例 `cancelledByParent`、1 项 L1 行尾检查为本次改动前既有环境失败，与本次无关。真实会话只读复测：该图片 `captureMessageResource` 返回 `image/webp` 62,208 字节，`understandingScope=single-message-image-resource`。
+
 ## 1.4.65（2027-01-01 适配 DSH 0.4.0-rc.2 宿主版本区间）
 
 - **修复 DSH 升级到 0.4.0-rc.2 后插件被版本检查拒载。** `package.json` 的 `engines.dsh` 与 `peerDependencies["@deepseek-ai/dsh"]` 原区间止于 `<0.4.0-0`，0.4.0-rc.2 被判为不满足要求，profile 启动时直接跳过本插件（抖音回复、面板、工具全部离线）。两处同步追加 `|| >=0.4.0-rc.1 <0.4.1-0`（含 0.4.0-rc.1/rc.2 与 0.4.0 正式版，不含 0.4.1 预发布），`package-lock.json` 同步。无运行时代码改动；P7（engines 与 peer 一致 + peer optional）测试继续守门。

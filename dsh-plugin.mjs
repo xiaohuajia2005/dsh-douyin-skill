@@ -1,4 +1,5 @@
 import { TOOL_DEFINITIONS, validateToolArguments } from './tool-definitions.mjs?v=21';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
@@ -6,11 +7,13 @@ import { createNativeWatchDecision } from './native-watch-decision.mjs';
 import { prepareVideoFrames } from './video-storyboard.mjs';
 import { createNativeSparkGreeting } from './native-spark-greeting.mjs?v=10';
 import { bindNativePersonaContext } from './native-persona-context.mjs';
-import { createNativeSettingsRoute } from './native-settings.mjs?v=22';
+import { createNativeSettingsRoute } from './native-settings.mjs?v=23';
 import { NativeModelSettings } from './native-model-settings.mjs?v=10';
 import { bindNativeSettingsRoutes } from './native-settings-transport.mjs?v=18';
 import { randomUUID } from 'node:crypto';
 import { ScheduledWatch } from './scheduled-watch.mjs';
+import { startWatchdog } from './watchdog.mjs?v=3';
+import { dispatchAlerts, pickAlertAgent, readAlertConfig } from './watchdog-alerts.mjs?v=2';
 import { FriendInteractions } from './friend-interactions.mjs';
 import { ReplyDaemon } from './reply-daemon.mjs';
 import { UsageLedger } from './usage-ledger.mjs?v=2';
@@ -226,7 +229,7 @@ export async function apply(ctx, config = {}) {
   const getController = () => {
     if (disposed) throw new Error('抖音插件已卸载。');
     // 调度器复用延迟创建的控制器；只有实际观看或已许可回复需要浏览器。
-    controllerPromise ??= import('./core.mjs?v=35')
+    controllerPromise ??= import('./core.mjs?v=48')
       .then(({ BrowserController }) => (controllerRef = new BrowserController({ ...config, source: 'dsh', personaMemory: sharedPersona })))
       .catch((error) => { controllerPromise = undefined; controllerRef = null; throw error; });
     return controllerPromise;
@@ -238,7 +241,7 @@ export async function apply(ctx, config = {}) {
     return sharedPersona;
   }});
   const getWatch=async(exec,starting)=>{
-    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=21')]).then(async ([controller,{AutonomousWatch}])=>{
+    if (!watchPromise) watchPromise=Promise.all([getController(),import('./autonomous-watch.mjs?v=23')]).then(async ([controller,{AutonomousWatch}])=>{
       if(starting) sharedPersona.initialize({importLegacy:false});
       const route=exec.agent?.session?.requestHeader?.()?.config ?? exec.agent?.options ?? {};
       return new AutonomousWatch({controller,videoLimits:controller.limits(),personaMemory:sharedPersona,commentService:await controller.getComments(),reportService:await controller.getReport(),source:'dsh',config:{apiKey:'',baseUrl:'https://api.deepseek.com',model:route.model||'deepseek-flash'},...(starting?{decisionProvider:createNativeWatchDecision({llm:optionalService(ctx,'llm'),attachments:optionalService(ctx,'attachments'),agent:exec.agent})}:{})});
@@ -287,6 +290,7 @@ export async function apply(ctx, config = {}) {
   const disposers = [];
   const launchLifetime = new AbortController();
   let commandFiber, settingsFiber, cleanupPromise, cleanupFailed = false;
+  let watchdogHandle = null;
   const teardown = () => cleanupPromise ??= (async () => {
     disposed = true;
     // 先把此刻的退出码记下来。宿主关闭收尾那句 process.exit() 不带参数，会沿用 process.exitCode。
@@ -308,6 +312,7 @@ export async function apply(ctx, config = {}) {
       await shutdown.step('plugin.reply-daemon', () => replyDaemon.close(), 400);
       await shutdown.step('plugin.friends', () => friendInteractions.close(), 600);
       await shutdown.step('plugin.watch-schedule', () => watchSchedule.close(), 500);
+      await shutdown.step('plugin.watchdog', () => watchdogHandle?.stop?.(), 200);
       // abort 的监听方是同步跑的，谁在里面抛一下就会把这个 await 链带崩，单独兜住。
       try { launchLifetime.abort(new Error('抖音打开命令已卸载。')); } catch (error) { console.warn('[douyin] 中止打开命令时出错：', error?.message || String(error)); }
       await shutdown.step('plugin.command', () => commandFiber?.dispose(), 300);
@@ -383,6 +388,49 @@ export async function apply(ctx, config = {}) {
     } else {
       const commands = optionalService(ctx, 'commands');
       if (commands) disposers.push(commands.register(createNativeLaunchCommand({ getController, lifetimeSignal: launchLifetime.signal })));
+    }
+    // 2026-12-25：会话质量看门狗（只读规则 + 日报 + 实时异常上报给 Agent 接管）。DOUYIN_WATCHDOG=off 可关闭；DOUYIN_WATCHDOG_ALERT=off 只关上报。
+    if (String(process.env.DOUYIN_WATCHDOG ?? '').toLowerCase() !== 'off' && runtimePaths?.stateDir) {
+      try {
+        const wdStateDir = runtimePaths.stateDir;
+        let alertChain = Promise.resolve();
+        const logWatchdog = (event, payload) => { try { ctx.logger?.info?.(`[douyin-watchdog] ${event} ${JSON.stringify(payload)}`); } catch { /* 日志失败不影响 */ } };
+        const sendAlertToAgent = async ({ message, stateDir }) => {
+          // 2026-12-25：告警投递到独立的 DSH 自动化任务（schedule.submit），在它自己的后台会话里核查/接管，
+          // 不再 followup 当前 live 主会话，避免把看门狗报告刷进用户正在聊的窗口。
+          const scheduleSvc = optionalService(ctx, 'schedule');
+          const cfg = readAlertConfig(stateDir);
+          const taskId = cfg.automationTaskId;
+          const debug = {
+            at: new Date().toISOString(), mode: 'automation-task', taskId: taskId || null,
+            submitAvailable: typeof scheduleSvc?.submit === 'function', messageLength: message.length,
+          };
+          try {
+            fs.mkdirSync(path.join(stateDir, 'watchdog'), { recursive: true });
+            fs.writeFileSync(path.join(stateDir, 'watchdog', 'agent-notify-debug.json'), JSON.stringify(debug, null, 2));
+          } catch { /* 调试文件写不进不影响上报 */ }
+          if (!taskId) return { ok: false, error: '未配置自动化任务：state/watchdog/agent-alert-config.json 缺 automationTaskId' };
+          if (typeof scheduleSvc?.submit !== 'function') return { ok: false, error: 'schedule 服务不可用（ctx.get("schedule").submit 缺失），无法投递自动化任务' };
+          try { await scheduleSvc.submit(taskId, { text: message }); }
+          catch (error) { return { ok: false, error: 'schedule.submit 失败：' + (error?.message || String(error)) }; }
+          return { ok: true, agentId: 'schedule:' + taskId, mode: 'automation-task' };
+        };
+        const onWatchdogReport = (result) => {
+          alertChain = alertChain
+            .then(() => dispatchAlerts({ stateDir: wdStateDir, report: result.report, send: sendAlertToAgent, logger: logWatchdog }))
+            .then((outcome) => {
+              if (outcome?.sent || outcome?.reason === 'send-failed' || outcome?.reason === 'rate-limited') {
+                logWatchdog('watchdog.alert.' + String(outcome.reason).replace('-', '_'), { sent: outcome.sent, count: (outcome.due || []).length, agentId: outcome.agentId || null, error: outcome.error || null });
+              }
+              return outcome;
+            })
+            .catch((error) => { logWatchdog('watchdog.alert.error', { message: error?.message || String(error) }); });
+          return alertChain;
+        };
+        // 2026-12-25：关闭实时 fs.watch，改为插件在后台每 5 分钟巡检一次；专用浏览器关闭时不巡检、不上报，
+        // 由 watchSchedule/replyDaemon 保持插件进程生命周期，浏览器恢复后自动续上。
+        watchdogHandle = startWatchdog({ stateDir: wdStateDir, onReport: onWatchdogReport, logger: logWatchdog, requireBrowser: true, watch: false, intervalMs: 5 * 60_000, pollMs: 5 * 60_000, initialDelayMs: 5_000 });
+      } catch (error) { console.warn('[douyin] WatchDog 启动失败：', error?.message || String(error)); }
     }
     watchSchedule.start();
     void friendInteractions.start();

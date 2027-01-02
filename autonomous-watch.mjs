@@ -6,7 +6,7 @@ import { ApiAgent, redact, watchDecisionMessages, parseWatchDecision } from './a
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { acquireStateLock, processAlive as alive } from './service/state-lock.mjs';
 import { appendEventLog } from './service/event-log.mjs';
-import { AutonomousShare, isSharePreflightNotSent } from './autonomous-share.mjs?v=10';
+import { AutonomousShare, isSharePreflightNotSent } from './autonomous-share.mjs?v=11';
 import { AutonomousComments, isCommentContentRejection } from './autonomous-comments.mjs?v=12';
 import { PublicCommentAgent } from './public-comment-agent.mjs?v=11';
 import { DailyReport } from './daily-report.mjs?v=12';
@@ -264,7 +264,19 @@ export class AutonomousWatch {
       if (!available.enabled || available.paused) { progress.status='paused'; break; }
       progress.currentIndex=index+1;save();
       if (!available.recipients.some(item=>item.id===recipientId)) { progress.skipped++;progress.completed++;save();continue; }
-      const delivery = await this.getShareService().share({evidenceId,videoId,recipientId,reason:decision.reason},{signal:this.abort.signal,watchRunId:this.runId});
+      let delivery;
+      try {
+        delivery = await this.getShareService().share({evidenceId,videoId,recipientId,reason:decision.reason},{signal:this.abort.signal,watchRunId:this.runId});
+      } catch (error) {
+        // 2026-12-20：分享前置条件拒绝（冷却期/安静时段/每日上限/身份缺失/发送锁等，share() 用带 status 的 fail 抛出，
+        // 此时尚未预留、未点击）只跳过这一个人，不能让整场自主观看跟着失败。
+        if (this.abort.signal?.aborted || error?.name === 'AbortError') throw error;
+        if (typeof error?.status !== 'number') throw error;
+        progress.skipped++; progress.completed++;
+        save();
+        this.onEvent({ type:'watch.share-skipped', code:'SHARE_REJECTED', status:error.status, videoId, recipientId, message: '该对象本次不能分享（' + String(error.message || error).slice(0, 120) + '），跳过，继续观看。' });
+        continue;
+      }
       this.onEvent(redact({type:'watch.share',delivery},[this.config.apiKey]));
       if (delivery?.skipped !== undefined || delivery?.status==='skipped' || ['SHARE_ALREADY_PROCESSED','SHARE_ALREADY_RECEIVED'].includes(delivery?.code)) {
         if (delivery.code==='SHARE_ALREADY_RECEIVED') {
@@ -583,6 +595,13 @@ export class AutonomousWatch {
         }
       } catch (error) { status = 'failed'; lastError ||= error.message; }
       this.running = false; if (!this.worker()?.owned) this.runId = null;
+      // 2026-12-20：观看结束（正常结束/额度用完/被停止）后把页面带回消息页，回复轮询不必等人工点「消息」。
+      try {
+        if (typeof this.controller.restoreChatPage === 'function') {
+          const returned = await this.controller.restoreChatPage();
+          this.onEvent({ type: 'watch.return_to_chat', ...returned });
+        }
+      } catch (error) { this.onEvent({ type: 'watch.return_to_chat_failed', message: redact(String(error?.message || error), [this.config.apiKey]).slice(0, 160) }); }
       try {
         if (!this.reportService && this.personaMemory.stateFile) this.reportService = new DailyReport({ personaMemory: this.personaMemory, now: this.now, stateDir: this.stateDir });
         for (const date of new Set([this.startedDate || day(this.now()), day(this.now())])) {

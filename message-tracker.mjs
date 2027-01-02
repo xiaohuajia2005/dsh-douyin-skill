@@ -4,4 +4,4 @@
 //   1. 全部 import 带 `?v=` 缓存戳，改调用方路径就是一批可避免的回归面；
 //   2. 回滚只需要把这一行改回去，调用方零改动；
 //   3. 证据层的依赖方向必须单向：evidence 不 import 任何上层，门面在上层这边。
-export { MessageIdentityTracker } from './evidence/identity.mjs';
+export { MessageIdentityTracker } from './evidence/identity.mjs?v=4';

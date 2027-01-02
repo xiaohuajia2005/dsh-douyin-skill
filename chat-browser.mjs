@@ -4,9 +4,9 @@ import path from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
-import { BrowserController } from './core.mjs?v=34';
-import { messageFingerprint, messageContent, messageWatermark, compareMessageWatermark } from './chat-message.mjs';
-import { MessageIdentityTracker } from './message-tracker.mjs';
+import { BrowserController } from './core.mjs?v=35';
+import { messageFingerprint, messageContent, messageWatermark, compareMessageWatermark } from './chat-message.mjs?v=27';
+import { MessageIdentityTracker } from './message-tracker.mjs?v=15';
 import { normalizePublicRow } from './evidence/rows.mjs';
 import {
   contactIdentityKey, sameConversationIdentity, normalizeDisplayName, contactOpaqueId, contactIdentityBinding, stableIdentityFields, expectedDomIdentity,
@@ -14,7 +14,7 @@ import {
 import { matchesAuthorizedContact, hasStableConversationIdentity, sameWeakConversation } from './contact-authorization.mjs';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 import { imageFileType, UPLOAD_STAGING_CONTRACT, readUploadStagingContractDom, readImageUploadPreviewDom, installImageDispatchGuardDom } from './chat-output.mjs';
-export { MessageIdentityTracker } from './message-tracker.mjs';
+export { MessageIdentityTracker } from './message-tracker.mjs?v=15';
 export { analyzeConversationDay } from './service/day-decision.mjs';
 
 // 只读豁免：用户明确要求“读私信 / 读视频”时，允许在前台浏览器里读取；
@@ -73,6 +73,20 @@ const readableDraft = value => value.replace(/[\u200B-\u200F\u202A-\u202E\u2060-
 // 这种两段式，一次都没发出去过（23:00 前那三次失败就是它）。
 // 只压空行，不动单换行：单换行输入框能如实保存，改了就变成掩盖真差异。
 export const composerComparable = value => readableDraft(String(value ?? '').replace(/\r\n?/g, '\n')).replace(/\n{2,}/g, '\n').trim();
+// 2026-12-28：发送回读比对口径。readConversationDom 的 clean() 会把气泡里的换行/连续空白折叠成单个空格；
+// 回复正文却可能是多段（含 \n）。两边都用这个函数折叠空白后再比，避免已送达的多段回复被判未确认。
+// Pending messages can lose new-tail classification before the server confirms them.
+// Remember identity only. A pending, ambiguous, changed or failed bubble never counts.
+export function trackOutgoingReadback(messages, beforeIds, readbackTarget, candidates) {
+  for (const item of messages) {
+    if (!item.id || beforeIds.has(item.id) || item.direction !== 'outgoing' || item.arrivalClassification !== 'new-tail' || readbackComparable(item.text) !== readbackTarget) continue;
+    if (!candidates.has(item.id)) candidates.set(item.id, messageFingerprint(item));
+  }
+  if (candidates.size !== 1) return null;
+  const matched = messages.filter(item => candidates.has(item.id) && item.direction === 'outgoing' && readbackComparable(item.text) === readbackTarget && candidates.get(item.id) === messageFingerprint(item));
+  return matched.length === 1 ? matched[0] : null;
+}
+export const readbackComparable = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
 
 // 只读：看当前会话输入框里有没有人在写。不输入、不点击、不按键、不切会话。
 // 页内序列化代码抓不到模块作用域，所以零宽字符清理在这里重复一份，
@@ -761,6 +775,22 @@ export async function readChatIdentityDom() {
     geometry: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
 }
 
+// 会话快照稳定性签名：正文、方向、顺序、媒体等逐字段比较；唯一例外是相对时间标签
+// （“N 分钟前”“刚刚”等）解析出的时间戳——它每次采样都基于当前时刻毫秒级漂移，
+// 若原样参与比较，带相对时间标签的会话永远采样不稳定（2026-12-22 皖江哈士奇卡死根因）。
+export function stableMessagesSignature(messages) {
+  return JSON.stringify((Array.isArray(messages) ? messages : []).map(message => {
+    const evidence = message?.dateEvidence;
+    const rawTime = String(evidence?.raw || '').trim();
+    const relativeTime = /^(?:刚刚|\d{1,3}\s*(?:秒|分钟|小时|天)前)$/.test(rawTime);
+    // 1) 相对时长标签直接派生（“刚刚”“9分钟前”…）；
+    // 2) 没有自身时间证据的消息（unverified-group-label / raw 为空）：newestFirst 时它们的 timestamp
+    //    是 reverse 前用 previousTime 补的，会继承上一条相对时间戳的毫秒漂移，也要从签名里剔除。
+    const unstableTime = evidence?.source !== 'message-attribute' && (relativeTime || evidence?.source === 'unverified-group-label');
+    return unstableTime ? { ...message, timestamp: '[relative-time]', dateEvidence: { ...evidence, raw: relativeTime ? '[relative-time]' : String(evidence?.raw ?? '') } } : message;
+  }));
+}
+
 export class ChatBrowser {
   constructor({ source = 'api-chat', controller, voiceCaptureDir = resolveRuntimePaths().mediaCaptureDir, fetchImpl = voiceAudioResponse, uploadContractHash = UPLOAD_STAGING_CONTRACT } = {}) {
     if (!['api-chat', 'dsh-chat'].includes(source)) throw new TypeError('私信入口须为 api-chat 或 dsh-chat。');
@@ -1183,7 +1213,7 @@ export class ChatBrowser {
       stop(signal);
       const current = await page.evaluate(readConversationDom, { ...expectedDomIdentity(contact), allowWeak: weak });
       if (!(weak ? sameWeakConversation(current, contact) : sameConversationIdentity(current, contact))) throw new Error('读取前会话身份发生变化。');
-      const signature = JSON.stringify(current.messages);
+      const signature = stableMessagesSignature(current.messages);
       if (!current.loading && previous === signature) return current;
       previous = current.loading ? undefined : signature;
       await page.waitForTimeout(150);
@@ -1402,15 +1432,35 @@ export class ChatBrowser {
       return out;
     }, { b64: bytes.toString('base64'), count });
   }
+  async conversationWithReadyImage(page, contact, recipientId, messageId, signal, timeoutMs = 4000) {
+    // 图片消息刚到时 <img> 可能还没解码完（complete/naturalWidth 尚未就绪），
+    // 直接判定「仍在加载」会让这一轮按未知附件回复；短暂等它就绪再读取资源。
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      let raw;
+      try { raw = await this.stableConversation(page, contact, signal); }
+      catch (error) {
+        // 图片加载完成前后网页消息列表会短暂闪烁，stableConversation 单次最多等 1.8 秒；
+        // 整体仍在等待预算内就再采一次，超时才把原错误抛出去。
+        if (Date.now() >= deadline) throw error;
+        stop(signal);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        continue;
+      }
+      const messages = this.publicMessages(recipientId, raw.messages);
+      const message = messages.find(item => item.id === messageId);
+      if (message?.media?.type !== 'image' || message.media.imageReady === true || Date.now() >= deadline) return { raw, messages, message };
+      stop(signal);
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
   async captureMessageResource(recipientId, messageId, { allowed = false, signal } = {}) {
     if (allowed !== true) return Promise.reject(new Error('查看画面需要这个指定联系人的明确授权。'));
     if (typeof messageId !== 'string' || !/^msg:[a-f0-9]{64}$/.test(messageId)) return Promise.reject(new TypeError('需要已读取的精确消息 ID。'));
     return this.withPage(async page => {
       const { contact, flags } = await this.select(page, recipientId, signal);
       if (flags.blocked) return { ...flags, frames: [], imageStatus: '登录或验证画面未采集。' };
-      const raw = await this.stableConversation(page, contact, signal);
-      const messages = this.publicMessages(recipientId, raw.messages);
-      const message = messages.find(item => item.id === messageId);
+      const { messages, message } = await this.conversationWithReadyImage(page, contact, recipientId, messageId, signal);
       if (!message?.media || message.unsupported || !['emoji', 'image'].includes(message.media.type)) throw new Error('该消息不是可读取的图片或表情。');
       if (message.media.type === 'image' && message.media.imageReady !== true) throw new Error('这条图片仍在加载，未读取资源。');
       await this.markMessages(page, messages);
@@ -1419,12 +1469,22 @@ export class ChatBrowser {
       if (await frame.count() !== 1) throw new Error('没有唯一的指定消息画面。');
       const src = await frame.locator('img').first().getAttribute('src').catch(() => null);
       if (!src) throw new Error('这条消息没有可直接读取的图片地址。');
-      let url; try { url = new URL(src); } catch { throw new Error('图片地址格式无效。'); }
-      if (url.protocol !== 'https:' || !/(^|\.)(douyinpic\.com|byteimg\.com|douyin\.com)$/.test(url.hostname)) throw new Error('图片地址不属于抖音资源域。');
-      const timeout = AbortSignal.timeout(10_000);
-      const response = await fetch(url.href, { redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-      if (!response.ok) throw new Error(`图片资源下载失败（HTTP ${response.status}）。`);
-      const bytes = Buffer.from(await response.arrayBuffer());
+      let bytes;
+      if (src.startsWith('data:')) {
+        // 2027-01-02：收到的图片在网页里是 data:image/...;base64 内联资源，
+        // 不再是 douyinpic CDN 地址；直接从内联数据取原始字节，不再要求 CDN 域名。
+        const inline = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/i.exec(src);
+        if (!inline) throw new Error('图片地址格式无效。');
+        if (inline[2].length > 11_000_000) throw new Error('图片资源过大，未读取。');
+        bytes = Buffer.from(inline[2], 'base64');
+      } else {
+        let url; try { url = new URL(src); } catch { throw new Error('图片地址格式无效。'); }
+        if (url.protocol !== 'https:' || !/(^|\.)(douyinpic\.com|byteimg\.com|douyin\.com)$/.test(url.hostname)) throw new Error('图片地址不属于抖音资源域。');
+        const timeout = AbortSignal.timeout(10_000);
+        const response = await fetch(url.href, { redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+        if (!response.ok) throw new Error(`图片资源下载失败（HTTP ${response.status}）。`);
+        bytes = Buffer.from(await response.arrayBuffer());
+      }
       const type = imageFileType(bytes);
       if (type.extension === 'gif') {
         const decoded = await this.decodeGifFrames(page, bytes, 4);
@@ -1439,9 +1499,7 @@ export class ChatBrowser {
     return this.withPage(async page => {
       const { contact, flags } = await this.select(page, recipientId, signal);
       if (flags.blocked) return { ...flags, frames: [], imageStatus: '登录或验证画面未采集。' };
-      const raw = await this.stableConversation(page, contact, signal);
-      const messages = this.publicMessages(recipientId, raw.messages);
-      const message = messages.find(item => item.id === messageId);
+      const { messages, message } = await this.conversationWithReadyImage(page, contact, recipientId, messageId, signal);
       if (!message?.media || message.unsupported || !['emoji', 'image', 'shared-work'].includes(message.media.type)) throw new Error('该消息没有已识别的图片、表情或分享作品画面。');
       if (message.media.type === 'image' && message.media.imageReady !== true) throw new Error('这条图片仍在加载或未提供实际图像，未把占位符当作图片。');
       const animatedFrame = message.media.animatedHint === true || forceAnimated === true;
@@ -2058,7 +2116,8 @@ export class ChatBrowser {
         monitoring = false; clearInterval(monitor); stop(signal);
         failureStage = 'readback';
         const beforeIds = new Set(expected), sentCandidates = new Map();
-        for (let attempt = 0; attempt < 20; attempt += 1) {
+        const readbackTarget = readbackComparable(message);
+        for (let attempt = 0; attempt < 30; attempt += 1) {
           if (attempt === 3 && !readableDraft(await editor.innerText().catch(() => ''))) {
             // 只重新挂载这个已授权会话一次，不重复输入或点击发送。
             const reopened = await this.select(page, recipientId, signal, { refresh: true, weak });
@@ -2067,8 +2126,7 @@ export class ChatBrowser {
           const after = await page.evaluate(readConversationDom, { ...expectedDomIdentity(contact), allowWeak: weak });
           if (!matches(after)) return { ...receipt, confirmed: false, deliveryUncertain: true, reason: '发送后会话发生变化，未再次发送。' };
           const messages = this.publicMessages(recipientId, after.messages);
-          for (const item of messages) if (item.direction === 'outgoing' && item.text === message.trim() && item.arrivalClassification === 'new-tail' && !beforeIds.has(item.id) && item.serverConfirmed !== false && !item.pending && !item.failed) sentCandidates.set(item.id, messageFingerprint(item));
-          const sent = sentCandidates.size === 1 ? messages.find(item => sentCandidates.has(item.id) && item.direction === 'outgoing' && item.text === message.trim() && sentCandidates.get(item.id) === messageFingerprint(item)) : null;
+          const sent = trackOutgoingReadback(messages,beforeIds,readbackTarget,sentCandidates);
           if (sent && sent.serverConfirmed !== false && !sent.failed && !sent.pending) return { ...receipt, confirmed: true, messageId: sent.id, deliveryUncertain: false, ...(clearedDraft ? { clearedDraft } : {}) };
           if (sent?.failed) return { ...receipt, confirmed: false, deliveryUncertain: true, reason: '网页显示发送失败，未自动重试。' };
           stop(signal);

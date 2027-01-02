@@ -124,7 +124,22 @@ export class AutonomousShare {
     const receivedRecipients = typeof videoId === 'string' && /^\d{1,64}$/.test(videoId) ? inboundReceipts(this.stateDir, { videoId, now: this.now() }).filter(item => permitted.has(item.recipientId)).map(({ recipientId, at }) => ({ recipientId, at })) : [];
     const sharePolicy = this.policy();
     const dailyRemaining = Math.max(0, sharePolicy.dailyLimit - (this.ledger().days[day(this.now())] || 0));
-    return { enabled: state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0 && dailyRemaining > 0 && !inQuietHours(shanghaiHour(this.now()), sharePolicy.quietStartHour, sharePolicy.quietEndHour), dailyRemaining, paused: state.paused, recipients: state.shareableRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
+    // 2026-12-20：收件人冷却期内的好友不再出现在可选 recipients 里（之前只拦在 allowed() 抛错，
+    // 观看循环不知道，一挑到冷却中的好友就整场失败）。cooldownRecipients 留给调用方展示原因。
+    const cooldownMs = sharePolicy.recipientCooldownHours * 3_600_000, cooldownNow = this.now();
+    const cooldownMap = new Map();
+    for (const item of this.ledger().operations) {
+      if (!processedStatuses.has(item.status) || !item.recipientId) continue;
+      const at = Date.parse(item.startedAt || item.completedAt || '');
+      if (Number.isFinite(at) && cooldownNow - at < cooldownMs) {
+        const until = at + cooldownMs;
+        const previous = cooldownMap.get(item.recipientId);
+        if (!previous || until > previous.until) cooldownMap.set(item.recipientId, { until, since: at });
+      }
+    }
+    const eligibleRecipients = state.shareableRecipients.filter(item => !cooldownMap.has(item.id));
+    const cooldownRecipients = state.shareableRecipients.filter(item => cooldownMap.has(item.id)).map(item => ({ id: item.id, name: item.name, until: new Date(cooldownMap.get(item.id).until).toISOString() }));
+    return { enabled: state.enabled && !state.paused && !state.busy && !state.inProgress && state.shareableRecipients.length>0 && dailyRemaining > 0 && !inQuietHours(shanghaiHour(this.now()), sharePolicy.quietStartHour, sharePolicy.quietEndHour), dailyRemaining, paused: state.paused, recipients: eligibleRecipients, cooldownRecipients, unavailableRecipients: state.unavailableRecipients, processedRecipients, receivedRecipients, deliveryType: 'native-card', currentObservedVideoOnly: true };
   }
   configure(input = {}, { explicit = false } = {}) {
     if (!explicit) throw fail('自主分享许可只能由用户在本机设置。', 403);
@@ -152,6 +167,7 @@ export class AutonomousShare {
     if (!evidencePattern.test(evidenceId) || typeof videoId !== 'string' || !/^\d{1,64}$/.test(videoId)) throw fail('自主分享必须引用当前作品的真实观察证据。', 400);
     const observation = this.personaMemory.snapshot().recentObservations.find(item => item.id === evidenceId);
     if (!observation || observation.videoId !== videoId || observation.url !== `https://www.douyin.com/video/${videoId}` || !observation.sources?.includes(this.source) || observation.privacy !== 'internal-reference' || observation.visibility !== 'account-visible-unverified') throw fail('自主分享没有找到该入口实际记录的同一作品观察。');
+    if (observation.kind !== 'visual' || !Number.isInteger(observation.frameCount) || observation.frameCount < 2) throw fail('自主分享至少需要同一作品的两帧真实画面，不能仅凭标题或封面分享。');
     return observation;
   }
   allowed(input, { signal, watchRunId, operationId, sessionId } = {}) {

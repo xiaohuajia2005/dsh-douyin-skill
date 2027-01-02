@@ -24,7 +24,7 @@ function fixture({ inbound = [], shareable = [1, 2], now = BASE } = {}) {
   writeJson(path.join(dir, 'friend-interactions-policy.json'), { version: 1, enabled: true });
   writeJson(path.join(dir, 'chat-policy.json'), { version: 1, enabled: true, allowlist: shareable.map(n => contact(n)), dailyReplyLimit: null });
   if (inbound.length) writeJson(path.join(dir, 'chat-inbound-shares.json'), { version: 1, items: inbound });
-  const observations = [{ id: evidenceId, videoId: '7000000000000000001', url: 'https://www.douyin.com/video/7000000000000000001', sources: ['api'], privacy: 'internal-reference', visibility: 'account-visible-unverified' }];
+  const observations = [{ id: evidenceId, kind: 'visual', frameCount: 3, videoId: '7000000000000000001', url: 'https://www.douyin.com/video/7000000000000000001', sources: ['api'], privacy: 'internal-reference', visibility: 'account-visible-unverified' }];
   const share = new AutonomousShare({
     personaMemory: { snapshot: () => ({ recentObservations: observations }) },
     videoLimits: { state: () => ({ allowed: true, session: { id: 'session-1', status: 'active' } }) },
@@ -171,4 +171,14 @@ test('补记历史卡片沿用消息自身时间，不从补记时刻重算窗�
   log.record(friend, [{ ...card(messageId(2), '7000000000000000022'), sentAt: '2026-10-01T00:00:00.000Z' }]);
   assert.equal(readInboundShares(dir).items[1].at, '2026-10-01T00:00:00.000Z');
   assert.equal(inboundShareOf(dir, { recipientId: friend.id, videoId: '7000000000000000022', now: BASE }), null);
+});
+
+test('自动分享拒绝单帧和纯页面元数据',()=>{
+  const {share,observations}=fixture();
+  const input={evidenceId,videoId:observations[0].videoId};
+  assert.equal(share.evidence(input).frameCount,3);
+  observations[0].frameCount=1;
+  assert.throws(()=>share.evidence(input),/两帧/);
+  Object.assign(observations[0],{kind:'dom',frameCount:3});
+  assert.throws(()=>share.evidence(input),/两帧/);
 });

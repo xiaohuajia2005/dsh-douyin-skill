@@ -29,13 +29,22 @@ export function localHour(now = Date.now()) {
   return Number.isFinite(value) ? value % 24 : null;
 }
 
+// 2026-12-20：问候的"一天"可以配置起点（dayStartHour，默认 0）。配置 4 表示
+// 04:00 → 次日 04:00（仍按 Asia/Shanghai）：把时刻往前拨 4 小时再取北京日期即可。
+export function greetDay(value, dayStartHour = 0) {
+  const at = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(at.getTime())) return null;
+  const hour = ((Math.floor(Number(dayStartHour) || 0) % 24) + 24) % 24;
+  return localDay(new Date(at.getTime() - hour * 3_600_000));
+}
+
 // 今天该不该审计：到点、且今天还没审过。一天只审一次，失败也不重试 ——
 // 重试只会让面板里堆同一件事的多条记录。
-export function greetAuditDue({ now = Date.now(), record = null, hour } = {}) {
+export function greetAuditDue({ now = Date.now(), record = null, hour, dayStartHour = 0 } = {}) {
   const current = Number.isFinite(Number(hour)) ? Number(hour) % 24 : localHour(now);
   if (current === null) return { due: false, reason: '拿不到本机时间。' };
   if (current < GREET_AUDIT_HOUR) return { due: false, reason: `未到 ${GREET_AUDIT_HOUR} 点。` };
-  const day = localDay(now);
+  const day = greetDay(now, dayStartHour);
   if (!day) return { due: false, reason: '拿不到本机日期。' };
   if (record?.day === day) return { due: false, reason: '今天已经审计过。' };
   return { due: true, day, hour: current };
@@ -53,13 +62,13 @@ const textOf = message => {
 
 // 今天有没有从这位好友这里出去过消息。水位里的 context 只保留最近若干条，
 // 但 22 点审计看的正是当天，够用。
-function outgoingToday(mark, day) {
+function outgoingToday(mark, day, dayStartHour = 0) {
   const list = Array.isArray(mark?.context) ? mark.context : [];
   let latest = null;
   for (const message of list) {
     if (message?.sender !== 'outgoing') continue;
     const at = message.sentAt || message.timestamp;
-    if (localDay(at) !== day) continue;
+    if (greetDay(at, dayStartHour) !== day) continue;
     if (!latest || Date.parse(at) > Date.parse(latest)) latest = at;
   }
   return latest;
@@ -81,8 +90,9 @@ export function buildGreetAudit({
   catchUpMaxAgeHours = 12,
   quiet = false,
   hour = null,
+  dayStartHour = 0,
 } = {}) {
-  const today = day || localDay(now);
+  const today = day || greetDay(now, dayStartHour);
   const at = new Date(now).toISOString();
   const idleLimit = Number.isFinite(Number(minIdleHours)) ? Math.max(0, Number(minIdleHours)) : 2;
   const catchUpLimit = Number.isFinite(Number(catchUpMaxAgeHours)) && Number(catchUpMaxAgeHours) > 0 ? Number(catchUpMaxAgeHours) : 12;
@@ -103,7 +113,7 @@ export function buildGreetAudit({
     // 今天有出站只能证明"联系过"，前提是没有留下没回上的尾巴：
     // 先回了两句、对方又发来一条、之后没管 —— 这种必须报出来，不能被"今天发过消息"盖掉。
     if (last?.sender !== 'incoming') {
-      const repliedAt = outgoingToday(mark, today);
+      const repliedAt = outgoingToday(mark, today, dayStartHour);
       if (repliedAt) {
         replied.push({ id: contact.id, name, at: repliedAt, stamp: stamp(repliedAt) });
         continue;
